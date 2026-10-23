@@ -1,0 +1,76 @@
+.task-info-dialog {
+  width: min(54rem, calc(100% - 2rem));
+  max-height: calc(100dvh - 2rem);
+  overflow-y: auto;
+  padding: 1.25rem;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #fff;
+  color: #283c5c;
+  box-shadow: 0 20px 70px #0b214d32;
+}
+
+.task-info-dialog::backdrop {
+  background: #13244265;
+}
+
+.task-info-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1rem;
+  margin-bottom: .75rem;
+}
+
+.task-info-heading h2 {
+  margin: 0;
+  font-size: 1.125rem;
+  font-weight: 600;
+}
+
+.task-info-facts {
+  display: grid;
+  gap: .375rem;
+  margin: 0;
+  font-size: .9375rem;
+  line-height: 1.6;
+}
+
+.task-info-facts > div {
+  display: grid;
+  grid-template-columns: 5.5rem minmax(0, 1fr);
+  gap: .75rem;
+}
+
+.task-info-facts dt {
+  color: #78889d;
+}
+
+.task-info-facts dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.task-info-source {
+  max-height: 5.5rem;
+  overflow-y: auto;
+}
+
+.task-info-footer {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 1rem;
+}
+
+@media (max-width: 480px) {
+  .task-info-dialog {
+    padding: 1rem;
+  }
+
+  .task-info-facts > div {
+    grid-template-columns: 4.75rem minmax(0, 1fr);
+    gap: .5rem;
+  }
+}

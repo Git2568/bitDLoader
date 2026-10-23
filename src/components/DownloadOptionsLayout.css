@@ -1,0 +1,148 @@
+.download-options-dialog .dialog-header {
+  padding: 14px 20px;
+  gap: 10px;
+}
+
+.download-options-dialog .dialog-icon {
+  width: 34px;
+  height: 36px;
+  border-radius: 9px;
+}
+
+.download-options-dialog .dialog-footer {
+  padding: 12px 20px;
+}
+
+.download-options-layout {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.download-options-top {
+  display: grid;
+  flex: 0 0 auto;
+  gap: 10px;
+  padding: 14px 20px;
+}
+
+.download-options-row {
+  display: grid;
+  grid-template-columns: 6.5rem minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+}
+
+.download-options-row > label {
+  color: #657893;
+  font-size: .9375rem;
+}
+
+.download-options-control {
+  min-width: 0;
+}
+
+.download-options-dialog input,
+.download-options-dialog select,
+.download-options-dialog textarea {
+  width: 100%;
+  min-width: 0;
+  padding: 6px 9px;
+  font-size: .9375rem;
+  line-height: 1.5;
+}
+
+.download-options-dialog input[type="checkbox"] {
+  width: auto;
+}
+
+.download-options-directory,
+.download-options-limit {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.download-options-directory > input {
+  flex: 1 1 0;
+}
+
+.download-options-directory > .button {
+  min-height: 0;
+  padding: 6px 9px;
+  font-size: .875rem;
+}
+
+.download-options-limit > input {
+  flex: 1 1 4.5rem;
+}
+
+.download-options-limit > select {
+  flex: 1 1 8rem;
+}
+
+.download-options-limit > select:last-child:not(:first-child) {
+  flex: 0 0 6rem;
+}
+
+.download-options-layout .dialog-tabs {
+  margin: 0;
+  padding: 0 20px;
+}
+
+.download-options-layout .dialog-tabs button {
+  padding: 10px 1px;
+}
+
+.download-options-layout .download-options-content {
+  display: grid;
+  align-content: start;
+  gap: 12px;
+  padding: 14px 20px 18px;
+}
+
+.download-options-layout .download-options-content[hidden] {
+  display: none;
+}
+
+.download-options-dialog .hash-input {
+  margin-top: 0;
+}
+
+.download-options-content .dialog-fieldset {
+  display: grid;
+  min-width: 0;
+  gap: 12px;
+}
+
+.download-options-content .option-panel {
+  gap: 12px;
+}
+
+.download-options-content textarea {
+  resize: vertical;
+}
+
+.download-options-note {
+  margin: 0;
+  color: #73839a;
+  font-size: .875rem;
+  line-height: 1.6;
+}
+
+@media (max-width: 560px) {
+  .download-options-row {
+    grid-template-columns: 5.5rem minmax(0, 1fr);
+    gap: 8px;
+  }
+
+  .download-options-limit {
+    flex-wrap: wrap;
+  }
+
+  .download-options-limit > select:first-child {
+    flex-basis: 100%;
+  }
+}

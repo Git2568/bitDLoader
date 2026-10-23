@@ -1,0 +1,67 @@
+.task-options-dialog {
+  max-width: 680px;
+}
+
+.task-options-dialog .dialog-header {
+  padding: 16px 20px;
+  gap: 10px;
+}
+
+.task-options-dialog .dialog-header > svg {
+  flex-shrink: 0;
+  color: #6b82a4;
+}
+
+.task-options-heading {
+  min-width: 0;
+}
+
+.task-options-heading p {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-options-explanation {
+  margin: 0;
+  font-size: .875rem;
+  line-height: 1.6;
+  color: #73839a;
+}
+
+.task-options-dialog input,
+.task-options-dialog select,
+.task-options-dialog textarea {
+  width: 100%;
+  min-width: 0;
+  padding: 6px 9px;
+  font-size: .9375rem;
+  line-height: 1.5;
+}
+
+.task-options-dialog input[readonly],
+.task-options-dialog textarea[readonly],
+.task-options-dialog select:disabled {
+  color: #65758b;
+  background: #f8fafd;
+}
+
+.task-options-headers {
+  align-items: start;
+}
+
+.task-options-headers textarea {
+  resize: vertical;
+  min-height: 4.5rem;
+}
+
+.task-options-dialog .dialog-footer {
+  padding: 12px 20px;
+}
+
+.task-options-dialog .dialog-footer .button {
+  min-height: 0;
+  padding: 7px 13px;
+  font-size: .9375rem;
+}
+

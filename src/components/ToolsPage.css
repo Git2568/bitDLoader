@@ -1,0 +1,89 @@
+.tools-page {
+  min-width: 0;
+}
+
+.tools-page-heading {
+  margin-bottom: 24px;
+}
+
+.tools-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 20rem), 23rem));
+  gap: 16px;
+  align-items: start;
+}
+
+.tool-card {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr) 17px;
+  align-items: start;
+  gap: 12px;
+  padding: 18px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: #fff;
+  color: #20304e;
+  text-decoration: none;
+  transition: border-color .15s, box-shadow .15s;
+}
+
+.tool-card:hover {
+  border-color: #b6c9ef;
+  box-shadow: 0 3px 12px #15356b0b;
+}
+
+.tool-card:focus-visible {
+  outline: 3px solid #8aabff;
+  outline-offset: 3px;
+}
+
+.tool-card[aria-disabled="true"] {
+  cursor: wait;
+}
+
+.tool-card-icon {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: #edf3ff;
+  color: var(--blue);
+}
+
+.tool-card-content {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+
+.tool-card-title {
+  font-size: 1.08rem;
+  line-height: 1.5;
+  font-weight: 600;
+}
+
+.tool-card-description {
+  color: #7b879c;
+  font-size: .92rem;
+  line-height: 1.5;
+}
+
+.tool-card-site {
+  color: #6980a4;
+  font-size: .85rem;
+}
+
+.tool-card-arrow {
+  margin-top: 2px;
+  color: #7b879c;
+}
+
+.tools-error {
+  margin-top: 14px;
+  color: #b13b48;
+  font-size: .95rem;
+}
