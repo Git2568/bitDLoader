@@ -1,10 +1,14 @@
 import { useEffect, useId, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { desktopAvailable, downloadApi, errorMessage } from "../lib/download-api";
-import type { DownloadDefaults, HttpHeader, ParsedDownloadInput, RateLimit, TaskSnapshot, TaskSpec } from "../types/task";
+import { HttpHeadersError, parseHttpHeaders } from "../lib/http-headers";
+import { taskProxyChoice } from "../lib/proxy-settings";
+import type { DownloadDefaults, HttpHeader, ParsedDownloadInput, ProxyChoice, RateLimit, TaskSnapshot, TaskSpec } from "../types/task";
 import DownloadOptionsLayout from "./DownloadOptionsLayout";
 import type { OptionsTab } from "./DownloadOptionsLayout";
 import Icon from "./Icon";
+import HttpRefererField from "./HttpRefererField";
+import TaskProxyFields from "./TaskProxyFields";
 
 export default function HttpTaskDialog({ draft, defaults, onClose, onCreated }: {
   draft: ParsedDownloadInput;
@@ -26,8 +30,10 @@ export default function HttpTaskDialog({ draft, defaults, onClose, onCreated }: 
   const [limitMode, setLimitMode] = useState<RateLimit["type"]>("inherit");
   const [limit, setLimit] = useState("");
   const [unit, setUnit] = useState("1048576");
-  const [proxy, setProxy] = useState<"inherit" | "direct">("inherit");
+  const [proxy, setProxy] = useState<ProxyChoice["type"]>("inherit");
+  const [proxyAddress, setProxyAddress] = useState("");
   const [headers, setHeaders] = useState("");
+  const [referer, setReferer] = useState("");
   const [retries, setRetries] = useState(String(defaults?.maxRetries ?? 2));
   const [algorithm, setAlgorithm] = useState<"none" | "md5" | "sha256">("none");
   const [hash, setHash] = useState("");
@@ -109,29 +115,17 @@ export default function HttpTaskDialog({ draft, defaults, onClose, onCreated }: 
       }
       downloadLimit = { type: "bytes_per_second", value: Math.floor(bytesPerSec) };
     }
+    let taskProxy: ProxyChoice;
+    try { taskProxy = taskProxyChoice(proxy, proxyAddress); }
+    catch (cause) { invalid(errorMessage(cause), proxy === "custom" ? "proxy-address" : "proxy", "download"); return; }
     const retryCount = retries.trim() ? Number(retries) : null;
     if (retryCount !== null && (!Number.isInteger(retryCount) || retryCount < 0 || retryCount > 10)) {
       invalid("重试次数应为 0 到 10 之间的整数，留空继承默认设置。", "retries", "advanced"); return;
     }
-    const requestHeaders: HttpHeader[] = [];
-    let headerBytes = 0;
-    const encoder = new TextEncoder();
-    for (const [index, line] of headers.split(/\r?\n/).entries()) {
-      if (!line.trim()) continue;
-      const colon = line.indexOf(":");
-      const headerName = line.slice(0, colon).trim();
-      const headerValue = line.slice(colon + 1).trim();
-      if (colon < 1 || !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(headerName) || /[\x00-\x08\x0a-\x1f\x7f]/.test(headerValue)) {
-        invalid(`第 ${index + 1} 行请求头格式有误，请使用 Name: Value。`, "headers", "advanced"); return;
-      }
-      if (["range", "host", "content-length", "transfer-encoding", "accept-encoding"].includes(headerName.toLowerCase())) {
-        invalid(`请求头 ${headerName} 由下载引擎管理，请移除该项。`, "headers", "advanced"); return;
-      }
-      headerBytes += encoder.encode(headerName).length + encoder.encode(headerValue).length;
-      requestHeaders.push({ name: headerName, value: headerValue });
-      if (requestHeaders.length > 64 || headerBytes > 32768) {
-        invalid("请求头最多 64 项，总大小不能超过 32 KiB。", "headers", "advanced"); return;
-      }
+    let requestHeaders: HttpHeader[];
+    try { requestHeaders = parseHttpHeaders(headers, referer); }
+    catch (cause) {
+      invalid(errorMessage(cause), cause instanceof HttpHeadersError ? cause.field : "headers", "advanced"); return;
     }
     const cleanHash = hash.trim().toLowerCase();
     if (algorithm !== "none" && cleanHash && !new RegExp(`^[a-f0-9]{${algorithm === "md5" ? 32 : 64}}$`).test(cleanHash)) {
@@ -150,7 +144,7 @@ export default function HttpTaskDialog({ draft, defaults, onClose, onCreated }: 
         target: { directory: directory.trim(), name: cleanName || null },
         options: {
           priority: "normal", startPaused: false, downloadLimit,
-          proxy: { type: proxy }, fileConflict: conflict,
+          proxy: taskProxy, fileConflict: conflict,
         },
         protocol: { type: "http", url: parsed.url, options: { maxConnections: 1, headers: requestHeaders, maxRetries: retryCount } },
         checksum: algorithm !== "none" && cleanHash ? { algorithm, expected: cleanHash } : null,
@@ -163,8 +157,10 @@ export default function HttpTaskDialog({ draft, defaults, onClose, onCreated }: 
       else if (/目录/.test(message)) invalid(message, "directory");
       else if (/输出名称|文件名/.test(message)) invalid(message, "name", "basic");
       else if (/校验/.test(message)) invalid(message, "hash", "basic");
+      else if (/来源网页|Referer/.test(message)) invalid(message, "referer", "advanced");
       else if (/请求头/.test(message)) invalid(message, "headers", "advanced");
       else if (/重试|maxRetries/.test(message)) invalid(message, "retries", "advanced");
+      else if (/代理|Proxy/.test(message)) invalid(message, proxy === "custom" ? "proxy-address" : "proxy", "download");
       else setError(message);
     } finally {
       submitting.current = false;
@@ -203,9 +199,10 @@ export default function HttpTaskDialog({ draft, defaults, onClose, onCreated }: 
               <select id={`${fieldId}-limit-mode`} value={limitMode} onChange={(event) => setLimitMode(event.target.value as typeof limitMode)}><option value="inherit">继承默认设置</option><option value="unlimited">不限速</option><option value="bytes_per_second">自定义上限</option></select>
               {limitMode === "bytes_per_second" && <><input id={`${fieldId}-limit`} aria-label="下载速度上限" type="number" min="0.001" step="any" inputMode="decimal" value={limit} onChange={(event) => setLimit(event.target.value)} placeholder="例如 5" /><select aria-label="限速单位" value={unit} onChange={(event) => setUnit(event.target.value)}><option value="1048576">MiB/s</option><option value="1024">KiB/s</option><option value="1">B/s</option></select></>}
             </div></div>
-            <div className="download-options-row"><label htmlFor={`${fieldId}-proxy`}>网络代理</label><select id={`${fieldId}-proxy`} value={proxy} onChange={(event) => setProxy(event.target.value as typeof proxy)}><option value="inherit">使用全局代理设置</option><option value="direct">直接连接</option></select></div>
+            <TaskProxyFields id={`${fieldId}-proxy`} mode={proxy} address={proxyAddress} onModeChange={setProxy} onAddressChange={setProxyAddress} disabled={locked} />
           </>}
           {tab === "advanced" && (isHttp ? <>
+            <HttpRefererField id={`${fieldId}-referer`} value={referer} onChange={setReferer} disabled={locked} />
             <div className="download-options-row"><label htmlFor={`${fieldId}-retries`}>最大重试次数</label><input id={`${fieldId}-retries`} type="number" min="0" max="10" step="1" value={retries} onChange={(event) => { retriesEdited.current = true; setRetries(event.target.value); }} placeholder="留空继承默认设置" /></div>
             <div className="download-options-row"><label htmlFor={`${fieldId}-headers`}>自定义请求头</label><textarea id={`${fieldId}-headers`} className="mono" rows={3} value={headers} onChange={(event) => setHeaders(event.target.value)} placeholder={"Referer: https://example.com\nUser-Agent: bitDLoader"} spellCheck={false} autoComplete="off" /></div>
             <p className="download-options-note">重试次数为 0 时不重试；请求头每行填写一个 Name: Value。</p>

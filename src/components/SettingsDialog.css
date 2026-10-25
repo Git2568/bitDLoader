@@ -221,6 +221,11 @@
   outline-offset: 1px;
 }
 
+.settings-count-control {
+  flex: 0 0 5.5rem;
+  width: 5.5rem;
+}
+
 .settings-network-control:disabled {
   background: #f5f7fa;
   color: #75849b;

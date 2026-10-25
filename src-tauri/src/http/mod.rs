@@ -1,7 +1,7 @@
 //! Single-connection, bounded-memory HTTP downloads.
-//!
-//! This first implementation accepts full `200 OK` responses only. It deliberately
-//! does not treat a partial `206` or an empty `204` response as a complete file.
+//! Managed downloads additionally persist and validate resumable prefixes.
+
+pub(crate) mod resume;
 
 use std::{
     io,
@@ -15,6 +15,7 @@ use percent_encoding::percent_decode_str;
 use reqwest::{
     header::{
         HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_DISPOSITION,
+        REFERER, SERVER,
     },
     Client, Response, StatusCode, Url,
 };
@@ -35,7 +36,7 @@ use crate::{
     },
     diagnostics::{redact_error_urls, DiagnosticRecorder, DiagnosticStage, TimingKind},
     input::sanitize_filename,
-    network_settings::{GlobalProxyMode, GlobalProxySettings},
+    network_settings::{resolve_task_proxy, GlobalProxyMode, GlobalProxySettings},
 };
 
 const BUFFER_SIZE: usize = 64 * 1024;
@@ -167,22 +168,8 @@ pub async fn download_http_tracked(
         ));
     }
 
-    let global_proxy = if matches!(spec.options.proxy, ProxyChoice::Inherit) {
-        global_proxy.validate().map_err(DownloadFailure::Error)?
-    } else {
-        GlobalProxySettings::default()
-    };
-    let proxy_mode = match &spec.options.proxy {
-        ProxyChoice::Direct => "direct",
-        ProxyChoice::Profile(_) => "profile",
-        ProxyChoice::Inherit => match global_proxy.mode {
-            GlobalProxyMode::System => "system",
-            GlobalProxyMode::Direct => "direct",
-            GlobalProxyMode::Custom => "custom",
-        },
-    };
+    let (client, proxy_mode) = build_client(spec, &global_proxy)?;
     recorder.set_proxy_mode(proxy_mode);
-    let client = build_client(spec, &global_proxy)?;
     let headers = build_headers(options)?;
     let max_retries = options.max_retries.unwrap_or(2);
     let mut attempt = 0_u32;
@@ -240,46 +227,53 @@ pub async fn download_http_tracked(
 fn build_client(
     spec: &TaskSpec,
     global_proxy: &GlobalProxySettings,
-) -> Result<Client, DownloadFailure> {
+) -> Result<(Client, &'static str), DownloadFailure> {
+    let effective_proxy =
+        resolve_task_proxy(&spec.options.proxy, global_proxy).map_err(DownloadFailure::Error)?;
+    let proxy_mode = match effective_proxy.mode {
+        GlobalProxyMode::System => "system",
+        GlobalProxyMode::Direct => "direct",
+        GlobalProxyMode::Custom if matches!(spec.options.proxy, ProxyChoice::Custom(_)) => {
+            "task_custom"
+        }
+        GlobalProxyMode::Custom => "global_custom",
+    };
+    let explicit_referer = matches!(
+        &spec.protocol,
+        ProtocolSpec::Http { options, .. }
+            if options.headers.iter().any(|header| header.name.eq_ignore_ascii_case("referer"))
+    );
     let mut builder = Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::limited(10))
+        // Reqwest otherwise replaces an explicit source with the previous
+        // download URL while following redirects.
+        .referer(!explicit_referer)
         .user_agent("bitDLoader/0.1")
         .no_gzip()
         .no_brotli()
         .no_deflate()
         .no_zstd();
-    match &spec.options.proxy {
-        ProxyChoice::Inherit => match global_proxy.mode {
-            GlobalProxyMode::System => {}
-            GlobalProxyMode::Direct => builder = builder.no_proxy(),
-            GlobalProxyMode::Custom => {
-                let proxy = reqwest::Proxy::all(&global_proxy.address).map_err(|_| {
-                    failure(
-                        TaskErrorCode::InvalidInput,
-                        TaskErrorStage::Preparing,
-                        "自定义代理地址无效",
-                        None,
-                        false,
-                    )
-                })?;
-                builder = builder.no_proxy().proxy(proxy);
-            }
-        },
-        ProxyChoice::Direct => builder = builder.no_proxy(),
-        ProxyChoice::Profile(_) => {
-            return Err(failure(
-                TaskErrorCode::InvalidInput,
-                TaskErrorStage::Preparing,
-                "当前版本尚不支持指定代理配置",
-                None,
-                false,
-            ));
+    match effective_proxy.mode {
+        GlobalProxyMode::System => {}
+        GlobalProxyMode::Direct => builder = builder.no_proxy(),
+        GlobalProxyMode::Custom => {
+            let proxy = reqwest::Proxy::all(&effective_proxy.address).map_err(|_| {
+                failure(
+                    TaskErrorCode::InvalidInput,
+                    TaskErrorStage::Preparing,
+                    "自定义代理地址无效",
+                    None,
+                    false,
+                )
+            })?;
+            builder = builder.no_proxy().proxy(proxy);
         }
     }
     builder
         .build()
+        .map(|client| (client, proxy_mode))
         .map_err(|error| request_failure(error, TaskErrorStage::Preparing))
 }
 
@@ -297,7 +291,16 @@ fn build_headers(options: &HttpOptions) -> Result<HeaderMap, DownloadFailure> {
         })?;
         if matches!(
             name.as_str(),
-            "range" | "host" | "content-length" | "transfer-encoding" | "accept-encoding"
+            "range"
+                | "if-range"
+                | "if-match"
+                | "if-none-match"
+                | "if-modified-since"
+                | "if-unmodified-since"
+                | "host"
+                | "content-length"
+                | "transfer-encoding"
+                | "accept-encoding"
         ) {
             return Err(failure(
                 TaskErrorCode::InvalidInput,
@@ -333,6 +336,7 @@ async fn download_attempt(
     recorder: &Arc<DiagnosticRecorder>,
     files: Option<&dyn DownloadFileTracker>,
 ) -> Result<DownloadOutcome, DownloadFailure> {
+    recorder.waiting_for_response();
     let request_timer = recorder.measure(TimingKind::Request);
     let mut response = tokio::select! {
         biased;
@@ -343,17 +347,9 @@ async fn download_attempt(
     };
     drop(request_timer);
     let status = response.status();
-    recorder.response(status.as_u16());
+    recorder.response(status.as_u16(), response.url().scheme() == "https");
     if status != StatusCode::OK {
-        return Err(failure(
-            TaskErrorCode::Protocol,
-            TaskErrorStage::Connecting,
-            &format!("服务器返回 HTTP {}，未提供完整下载响应", status.as_u16()),
-            Some(format!("HTTP {status}")),
-            status == StatusCode::REQUEST_TIMEOUT
-                || status == StatusCode::TOO_MANY_REQUESTS
-                || status.is_server_error(),
-        ));
+        return Err(response_failure(&response, headers));
     }
 
     recorder.stage(DiagnosticStage::Saving, "准备本地临时文件");
@@ -432,6 +428,7 @@ async fn download_attempt(
         cancel,
         updates,
         recorder,
+        None,
     )
     .await;
     // Tokio filesystem writes finish on its blocking pool. Finish outstanding
@@ -520,6 +517,7 @@ async fn transfer_body(
     cancel: &CancellationToken,
     updates: &Sender<DownloadUpdate>,
     recorder: &Arc<DiagnosticRecorder>,
+    mut checkpoint: Option<&mut resume::Session>,
 ) -> Result<(), DownloadFailure> {
     let transfer_timer = recorder.measure(TimingKind::Transfer);
     let mut ticker = interval(UPDATE_INTERVAL);
@@ -534,9 +532,9 @@ async fn transfer_body(
         .unwrap_or(BUFFER_SIZE);
     let rate_start = tokio::time::Instant::now();
     loop {
-        // Preserve one pending read and one timer across progress ticks. A new
-        // select branch must not restart the measurement every 250 milliseconds.
-        let read_timer = recorder.measure(TimingKind::NetworkWait);
+        // Preserve the pending network read across ticks, but do not attribute
+        // checkpoint sync or progress publication time to network waiting.
+        let mut read_timer = Some(recorder.measure(TimingKind::NetworkWait));
         let read = response.chunk();
         tokio::pin!(read);
         let chunk = loop {
@@ -544,8 +542,16 @@ async fn transfer_body(
                 biased;
                 _ = cancel.cancelled() => return Err(DownloadFailure::Cancelled),
                 _ = ticker.tick() => {
+                    drop(read_timer.take());
+                    if let Some(session) = checkpoint.as_deref_mut() {
+                        if session.checkpoint_due(progress.completed) {
+                            let _save_timer = recorder.measure(TimingKind::Save);
+                            session.checkpoint(writer, progress.completed, false).await?;
+                        }
+                    }
                     recorder.sample(false);
                     progress.emit(updates, cancel, TaskStatus::Downloading, 1).await?;
+                    read_timer = Some(recorder.measure(TimingKind::NetworkWait));
                 },
                 chunk = &mut read => {
                     break chunk.map_err(|error| request_failure(error, TaskErrorStage::Downloading))?;
@@ -558,7 +564,9 @@ async fn transfer_body(
         for bytes in chunk.chunks(slice_size) {
             if let Some(rate) = rate {
                 let expected_elapsed = Duration::from_secs_f64(
-                    (progress.completed as f64 + bytes.len() as f64) / rate as f64,
+                    (progress.completed.saturating_sub(progress.initial_bytes) as f64
+                        + bytes.len() as f64)
+                        / rate as f64,
                 );
                 wait_for_rate(
                     rate_start + expected_elapsed,
@@ -572,6 +580,20 @@ async fn transfer_body(
             }
             if cancel.is_cancelled() {
                 return Err(DownloadFailure::Cancelled);
+            }
+            if progress.response_end.is_some_and(|end| {
+                progress
+                    .completed
+                    .checked_add(bytes.len() as u64)
+                    .is_none_or(|next| next > end)
+            }) {
+                return Err(failure(
+                    TaskErrorCode::Integrity,
+                    TaskErrorStage::Downloading,
+                    "收到的数据超过服务器声明的响应区间",
+                    None,
+                    false,
+                ));
             }
             let write_timer = recorder.measure(TimingKind::Write);
             let written = writer
@@ -593,6 +615,15 @@ async fn transfer_body(
                     )
                 })?;
             recorder.written(bytes.len() as u64);
+            if let Some(session) = checkpoint.as_deref_mut() {
+                session.written(bytes);
+                if session.checkpoint_due(progress.completed) {
+                    let _save_timer = recorder.measure(TimingKind::Save);
+                    session
+                        .checkpoint(writer, progress.completed, false)
+                        .await?;
+                }
+            }
             if progress
                 .total
                 .is_some_and(|total| progress.completed > total)
@@ -613,6 +644,7 @@ async fn transfer_body(
             }
         }
     }
+    recorder.body_finished();
     recorder.sample(true);
     drop(transfer_timer);
     progress
@@ -649,6 +681,8 @@ struct Progress {
     filename: String,
     total: Option<u64>,
     completed: u64,
+    initial_bytes: u64,
+    response_end: Option<u64>,
     range_supported: Option<bool>,
     last_emit: Instant,
     last_bytes: u64,
@@ -661,6 +695,8 @@ impl Progress {
             filename,
             total,
             completed: 0,
+            initial_bytes: 0,
+            response_end: total,
             range_supported,
             last_emit: Instant::now(),
             last_bytes: 0,
@@ -1007,6 +1043,53 @@ fn conflict_failure(name: &str) -> DownloadFailure {
         "保存目录中已存在同名文件",
         Some(name.to_string()),
         false,
+    )
+}
+
+/// Diagnose access refusal before inspecting content encoding or resume ranges.
+/// A 403 alone cannot prove which access rule was triggered.
+fn response_failure(response: &Response, request_headers: &HeaderMap) -> DownloadFailure {
+    let status = response.status();
+    if status == StatusCode::FORBIDDEN {
+        let has_referer = request_headers
+            .get(REFERER)
+            .is_some_and(|value| !value.as_bytes().is_empty());
+        let message = if has_referer {
+            "服务器拒绝访问（HTTP 403）；已设置来源网页，请检查来源、登录信息或链接是否过期"
+        } else {
+            "服务器拒绝访问（HTTP 403）；可能缺少来源网页（Referer），也可能需要登录或更新链接"
+        };
+        let mut detail = if has_referer {
+            "任务已设置 Referer。请在任务选项的“高级 → 来源网页”中核对获取下载链接的网页地址；需要登录的资源还可能要求 Cookie 或 Authorization。"
+        } else {
+            "任务未配置来源网页（Referer）。请打开任务选项的“高级 → 来源网页”，填写获取下载链接的网页地址，保存后重新下载。也可在自定义请求头中填写 Referer: 网页地址。"
+        }
+        .to_string();
+        if response
+            .headers()
+            .get(SERVER)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.eq_ignore_ascii_case("cloudflare"))
+        {
+            detail.push_str("\n响应经过 Cloudflare；访问规则可能由站点安全策略控制。");
+        }
+        detail.push_str("\nHTTP 403 不能单独证明一定缺少来源，不会据此自动猜测来源或反复重试。");
+        return failure(
+            TaskErrorCode::HttpForbidden,
+            TaskErrorStage::Connecting,
+            message,
+            Some(detail),
+            false,
+        );
+    }
+    failure(
+        TaskErrorCode::Protocol,
+        TaskErrorStage::Connecting,
+        &format!("服务器返回 HTTP {}，未提供所需的下载响应", status.as_u16()),
+        Some(format!("HTTP {status}")),
+        status == StatusCode::REQUEST_TIMEOUT
+            || status == StatusCode::TOO_MANY_REQUESTS
+            || status.is_server_error(),
     )
 }
 

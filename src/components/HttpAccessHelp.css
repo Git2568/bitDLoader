@@ -1,0 +1,13 @@
+.http-access-help {
+  margin-top: 8px;
+  font-size: 0.875rem;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.http-access-help .button {
+  margin-top: 6px;
+  padding: 4px 9px;
+  min-height: 28px;
+  font-size: inherit;
+}

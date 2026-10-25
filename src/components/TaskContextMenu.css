@@ -153,3 +153,8 @@
   background: #ad3d36;
   color: #fff;
 }
+
+.task-export-menu { z-index: 1201; }
+.task-export-progress { margin: .5rem 0; color: #536985; font-size: .9375rem; }
+.task-export-note { margin-top: .5rem; }
+.task-action-notice > span { overflow-wrap: anywhere; }

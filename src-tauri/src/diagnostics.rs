@@ -28,6 +28,7 @@ pub enum DiagnosticStage {
     Completed,
     Failed,
     Cancelled,
+    Paused,
     Interrupted,
 }
 
@@ -75,6 +76,41 @@ pub struct DiagnosticEvent {
     pub stage: DiagnosticStage,
     pub attempt: u32,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<RequestEvent>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestPhase {
+    Request,
+    ProxyConnect,
+    TlsHandshake,
+    ServerResponse,
+    ResponseBody,
+    ResponseValidation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestOutcome {
+    Started,
+    Received,
+    Confirmed,
+    Completed,
+    Failed,
+    Interrupted,
+    Unobserved,
+    NotApplicable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestEvent {
+    pub phase: RequestPhase,
+    pub outcome: RequestOutcome,
+    /// Only actual observed status codes belong here, never inferred CONNECT 200s.
+    pub http_status: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,6 +180,10 @@ struct RecorderState {
     smoothed_speed: f64,
     statuses: Vec<u16>,
     endpoint_sampled: bool,
+    https_request: bool,
+    body_started: bool,
+    body_finished: bool,
+    received_at_request_start: u64,
 }
 
 #[derive(Debug)]
@@ -185,6 +225,7 @@ impl DiagnosticRecorder {
         let proxy_mode = match &spec.options.proxy {
             ProxyChoice::Inherit => "inherit",
             ProxyChoice::Direct => "direct",
+            ProxyChoice::Custom(_) => "task_custom",
             ProxyChoice::Profile(_) => "profile",
         };
         Self {
@@ -212,6 +253,7 @@ impl DiagnosticRecorder {
                         stage: DiagnosticStage::Queued,
                         attempt: 0,
                         message: "任务已进入调度队列".into(),
+                        request: None,
                     }],
                     findings: Vec::new(),
                     last_error: None,
@@ -225,6 +267,11 @@ impl DiagnosticRecorder {
                 smoothed_speed: 0.0,
                 statuses: Vec::new(),
                 endpoint_sampled: false,
+                https_request: matches!(&spec.protocol, ProtocolSpec::Http { url, .. }
+                    if reqwest::Url::parse(url).is_ok_and(|url| url.scheme() == "https")),
+                body_started: false,
+                body_finished: false,
+                received_at_request_start: 0,
             }),
         }
     }
@@ -291,21 +338,102 @@ impl DiagnosticRecorder {
         state.speed_bytes = state.value.metrics.transferred_bytes;
         state.smoothed_speed = 0.0;
         state.endpoint_sampled = false;
+        state.body_started = false;
+        state.body_finished = false;
+        state.received_at_request_start = state.value.metrics.received_bytes;
         set_stage(&mut state.value, DiagnosticStage::Requesting);
-        event(
+        event(&mut state.value, format!("开始第 {attempt} 轮下载请求"));
+    }
+
+    /// One retry attempt may fetch several bounded 206 responses. Reset the
+    /// observable response state before every send, not just before each retry.
+    pub(crate) fn waiting_for_response(&self) {
+        let mut state = self.lock();
+        state.value.http_status = None;
+        state.value.active_connections = 0;
+        state.body_started = false;
+        state.body_finished = false;
+        state.received_at_request_start = state.value.metrics.received_bytes;
+        set_stage(&mut state.value, DiagnosticStage::Requesting);
+        request_event(
             &mut state.value,
-            format!("开始第 {attempt} 次 HTTP 请求（重试从头下载）"),
+            RequestPhase::Request,
+            RequestOutcome::Started,
+            None,
+            "开始建立连接并等待下载服务器响应；DNS/TCP/TLS 未单独计时".into(),
+        );
+        let (outcome, message) = if state.value.proxy_mode == "direct" {
+            (
+                RequestOutcome::NotApplicable,
+                "本轮为应用层直连，不使用代理 CONNECT 隧道",
+            )
+        } else if !state.https_request {
+            (
+                RequestOutcome::Unobserved,
+                "起始地址为 HTTP，可能无需 CONNECT；是否因后续重定向使用隧道及原始状态码未单独采集",
+            )
+        } else if matches!(state.value.proxy_mode.as_str(), "system" | "inherit") {
+            (
+                RequestOutcome::Unobserved,
+                "系统自动代理是否实际使用 CONNECT 及其原始状态码未单独采集",
+            )
+        } else {
+            (
+                RequestOutcome::Unobserved,
+                "代理 CONNECT 原始响应未单独采集，当前没有可报告的隧道状态码",
+            )
+        };
+        request_event(
+            &mut state.value,
+            RequestPhase::ProxyConnect,
+            outcome,
+            None,
+            message.into(),
+        );
+        request_event(
+            &mut state.value,
+            RequestPhase::TlsHandshake,
+            RequestOutcome::Unobserved,
+            None,
+            "本次请求的 TLS 状态尚未独立确认；后续仅依据实际响应或底层握手错误记录结果".into(),
         );
     }
 
-    pub(crate) fn response(&self, status: u16) {
+    pub(crate) fn response(&self, status: u16, secure_response: bool) {
         let mut state = self.lock();
         state.value.http_status = Some(status);
         state.value.active_connections = 1;
         if !state.statuses.contains(&status) && state.statuses.len() < 16 {
             state.statuses.push(status);
         }
-        event(&mut state.value, format!("收到 HTTP {status} 响应头"));
+        if secure_response {
+            if matches!(
+                state.value.proxy_mode.as_str(),
+                "custom" | "global_custom" | "task_custom"
+            ) {
+                request_event(
+                    &mut state.value,
+                    RequestPhase::ProxyConnect,
+                    RequestOutcome::Confirmed,
+                    None,
+                    "收到 HTTPS 下载响应，据此确认代理隧道通过；CONNECT 原始状态码未采集".into(),
+                );
+            }
+            request_event(
+                &mut state.value,
+                RequestPhase::TlsHandshake,
+                RequestOutcome::Confirmed,
+                None,
+                "下载服务器 HTTPS 连接可用（由收到响应头确认，握手完成时间未单独采集）".into(),
+            );
+        }
+        request_event(
+            &mut state.value,
+            RequestPhase::ServerResponse,
+            RequestOutcome::Received,
+            Some(status),
+            format!("下载服务器返回 HTTP {status}，已收到响应头，开始核对下载响应"),
+        );
     }
 
     pub(crate) fn stage(&self, stage: DiagnosticStage, message: &str) {
@@ -349,7 +477,45 @@ impl DiagnosticRecorder {
         state.value.metrics.received_bytes =
             state.value.metrics.received_bytes.saturating_add(bytes);
         state.value.last_data_at_ms = Some(now_ms());
+        if bytes > 0 && !state.body_started {
+            state.body_started = true;
+            let status = state.value.http_status;
+            request_event(
+                &mut state.value,
+                RequestPhase::ResponseBody,
+                RequestOutcome::Started,
+                status,
+                "已收到首批响应体数据，开始读取并写入下载文件".into(),
+            );
+        }
         touch(&mut state.value);
+    }
+
+    pub(crate) fn body_finished(&self) {
+        let mut state = self.lock();
+        state.body_finished = true;
+        let bytes = state
+            .value
+            .metrics
+            .received_bytes
+            .saturating_sub(state.received_at_request_start);
+        let status = state.value.http_status;
+        request_event(
+            &mut state.value,
+            RequestPhase::ResponseBody,
+            RequestOutcome::Completed,
+            status,
+            format!("本次响应体读取结束，共接收 {bytes} 字节；文件长度、断点及完整性检查另行进行"),
+        );
+    }
+
+    pub(crate) fn restored(&self, bytes: u64) {
+        let mut state = self.lock();
+        state.value.metrics.completed_bytes = bytes;
+        event(
+            &mut state.value,
+            format!("已核对并复用 {bytes} 字节本地数据（不计入本轮网络流量）"),
+        );
     }
 
     pub(crate) fn written(&self, bytes: u64) {
@@ -372,6 +538,7 @@ impl DiagnosticRecorder {
             sample(&mut state, true);
         }
         state.value.active_connections = 0;
+        record_request_failure(&mut state, error);
         state.value.last_error = Some(error.clone());
         let bytes = state.value.metrics.completed_bytes;
         let speed = state.value.metrics.last_bytes_per_sec;
@@ -397,7 +564,10 @@ impl DiagnosticRecorder {
         set_stage(&mut state.value, DiagnosticStage::RetryWait);
         event(
             &mut state.value,
-            format!("等待 {} 毫秒后重试；本次临时文件已清理", millis(delay)),
+            format!(
+                "等待 {} 毫秒后重试；下次请求的响应结果单独记录",
+                millis(delay)
+            ),
         );
     }
 
@@ -405,6 +575,29 @@ impl DiagnosticRecorder {
         let mut state = self.lock();
         if state.value.finished_at_ms.is_some() {
             return;
+        }
+        if state.value.attempt > 0 {
+            if let Some(error) = &error {
+                if state.value.last_error.is_none() {
+                    record_request_failure(&mut state, error);
+                }
+            } else if matches!(status, TaskStatus::Paused | TaskStatus::Cancelled) {
+                if state.value.http_status.is_none()
+                    && state.value.stage == DiagnosticStage::Requesting
+                {
+                    request_event(&mut state.value, RequestPhase::ServerResponse, RequestOutcome::Interrupted, None,
+                        "等待下载服务器响应期间已停止；本次尚未收到 HTTP 响应头，代理和握手未采集的部分仍未知".into());
+                } else if state.value.http_status.is_some() && !state.body_finished {
+                    let response_status = state.value.http_status;
+                    request_event(
+                        &mut state.value,
+                        RequestPhase::ResponseBody,
+                        RequestOutcome::Interrupted,
+                        response_status,
+                        "已收到下载服务器响应头，响应体读取完成前已停止".into(),
+                    );
+                }
+            }
         }
         // Transfer completion / attempt failure already forces an endpoint.
         // Finalizing after a checksum or save must not replace it with zero.
@@ -426,6 +619,7 @@ impl DiagnosticRecorder {
         let (stage, message) = match status {
             TaskStatus::Completed => (DiagnosticStage::Completed, "下载及最终文件保存完成"),
             TaskStatus::Cancelled => (DiagnosticStage::Cancelled, "下载已取消"),
+            TaskStatus::Paused => (DiagnosticStage::Paused, "下载已暂停，可靠进度已保存"),
             TaskStatus::Failed => (DiagnosticStage::Failed, "下载失败，已保留本次诊断记录"),
             _ => (DiagnosticStage::Interrupted, "下载过程已中断"),
         };
@@ -568,8 +762,67 @@ fn event(value: &mut TaskDiagnostics, message: String) {
         stage: value.stage,
         attempt: value.attempt,
         message,
+        request: None,
     });
     touch(value);
+}
+
+fn request_event(
+    value: &mut TaskDiagnostics,
+    phase: RequestPhase,
+    outcome: RequestOutcome,
+    http_status: Option<u16>,
+    message: String,
+) {
+    event(value, message);
+    if let Some(event) = value.events.last_mut() {
+        event.request = Some(RequestEvent {
+            phase,
+            outcome,
+            http_status,
+        });
+    }
+}
+
+fn record_request_failure(state: &mut RecorderState, error: &TaskError) {
+    if state.value.http_status.is_none() && error.stage == TaskErrorStage::Connecting {
+        if is_tls_handshake_eof(error) {
+            request_event(&mut state.value, RequestPhase::TlsHandshake, RequestOutcome::Failed, None,
+                "TLS 握手中断：握手完成前连接已关闭；与代理还是下载服务器的哪一段握手尚未单独区分，不能据此补记 CONNECT 200".into());
+        } else {
+            request_event(
+                &mut state.value,
+                RequestPhase::Request,
+                RequestOutcome::Failed,
+                None,
+                "建立连接或等待响应时失败；DNS、TCP、代理隧道及 TLS 的具体中断位置未单独确认"
+                    .into(),
+            );
+        }
+        request_event(
+            &mut state.value,
+            RequestPhase::ServerResponse,
+            RequestOutcome::Interrupted,
+            None,
+            "本次未收到下载服务器的 HTTP 响应头，没有可报告的下载响应状态码".into(),
+        );
+    } else if let Some(status) = state.value.http_status {
+        if error.stage == TaskErrorStage::Downloading {
+            request_event(&mut state.value, RequestPhase::ResponseBody, RequestOutcome::Failed, Some(status),
+                format!("下载服务器已返回 HTTP {status}，随后响应体读取或数据范围检查失败；详细原因见失败记录"));
+        } else if error.stage == TaskErrorStage::Restoring {
+            request_event(&mut state.value, RequestPhase::ResponseValidation, RequestOutcome::Failed, Some(status),
+                format!("下载服务器已返回 HTTP {status}，但续传响应核验未通过，未将该响应追加为有效数据"));
+        }
+    }
+}
+
+fn is_tls_handshake_eof(error: &TaskError) -> bool {
+    error.detail.as_deref().is_some_and(|detail| {
+        detail
+            .to_ascii_lowercase()
+            .contains("unexpected eof during handshake")
+    })
 }
 
 fn findings(value: &TaskDiagnostics, statuses: &[u16]) -> Vec<DiagnosticFinding> {
@@ -595,21 +848,31 @@ fn findings(value: &TaskDiagnostics, statuses: &[u16]) -> Vec<DiagnosticFinding>
             "需要更高速度时，可在任务选项中提高或取消限速。",
         );
     }
-    for status in statuses.iter().copied().filter(|status| *status != 200) {
+    for status in statuses
+        .iter()
+        .copied()
+        .filter(|status| !matches!(status, 200 | 206))
+    {
         add(
             FindingCertainty::Confirmed,
-            if status == 429 {
+            if status == 403 {
+                "http_403"
+            } else if status == 429 {
                 "http_429"
             } else {
                 "http_status"
             },
-            if status == 429 {
+            if status == 403 {
+                "服务器拒绝访问"
+            } else if status == 429 {
                 "服务器返回请求过多"
             } else {
                 "服务器返回了非完整下载响应"
             },
             format!("至少一次请求收到 HTTP {status}；最终响应状态可能已因重试改变"),
-            if status == 429 {
+            if status == 403 {
+                "在任务选项的高级设置中填写或检查来源网页（Referer）；若仍失败，检查登录信息、链接有效期及站点访问规则。403 本身不能确定具体原因。"
+            } else if status == 429 {
                 "减少请求频率，等待后再重试；这不等于已证明服务器限制传输带宽。"
             } else {
                 "查看响应状态和重试记录，确认链接有效且允许下载。"
@@ -633,6 +896,11 @@ fn findings(value: &TaskDiagnostics, statuses: &[u16]) -> Vec<DiagnosticFinding>
                 "请求或读取发生超时",
                 "查看失败阶段及重试过程，尝试稍后重试或检查连接。",
             ),
+            TaskErrorCode::Network if error.stage == TaskErrorStage::Connecting && is_tls_handshake_eof(error) => (
+                "tls_handshake_interrupted",
+                "TLS 握手中断，未收到下载服务器响应",
+                "查看时间线中的 TLS 和代理 CONNECT 记录；未采集的隧道状态不能补记为 200。结合代理日志核对出口、规则和连接中断原因。",
+            ),
             TaskErrorCode::Network => (
                 "network_error",
                 "HTTP 请求出现网络错误",
@@ -642,6 +910,11 @@ fn findings(value: &TaskDiagnostics, statuses: &[u16]) -> Vec<DiagnosticFinding>
                 "protocol_error",
                 "HTTP 响应不符合下载要求",
                 "检查响应状态和下载地址。",
+            ),
+            TaskErrorCode::HttpForbidden => (
+                "http_access_denied",
+                "下载请求被站点拒绝",
+                "打开任务选项的高级设置，填写或检查来源网页（Referer）。需要登录时再检查 Cookie 或 Authorization；不要仅反复重试。",
             ),
             _ => ("task_error", "下载过程发生错误", "查看失败阶段及错误详情。"),
         };
@@ -765,4 +1038,161 @@ pub(crate) fn redact_error_urls(message: &str) -> String {
         remaining = &token[end..];
     }
     output.chars().take(2_048).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn recorder() -> DiagnosticRecorder {
+        let spec: TaskSpec = serde_json::from_value(serde_json::json!({
+            "target": { "directory": "C:\\Downloads" },
+            "protocol": { "type": "http", "url": "https://example.com/file" },
+            "options": { "proxy": { "type": "custom", "value": "http://127.0.0.1:7890/" } }
+        }))
+        .unwrap();
+        let recorder = DiagnosticRecorder::new(TaskId::new("timeline-fixture"), &spec);
+        recorder.set_proxy_mode("task_custom");
+        recorder
+    }
+
+    fn failure(stage: TaskErrorStage, detail: &str) -> TaskError {
+        TaskError {
+            code: TaskErrorCode::Network,
+            stage,
+            message: "网络请求失败".into(),
+            detail: Some(detail.into()),
+            retryable: true,
+        }
+    }
+
+    #[test]
+    fn handshake_failure_has_no_fabricated_http_or_connect_status() {
+        let recorder = recorder();
+        recorder.begin_attempt(1);
+        recorder.waiting_for_response();
+        recorder.attempt_failed(&failure(
+            TaskErrorStage::Connecting,
+            "unexpected EOF during handshake",
+        ));
+        let report = recorder.snapshot();
+        assert_eq!(report.http_status, None);
+        assert!(report
+            .events
+            .iter()
+            .filter_map(|event| event.request.as_ref())
+            .all(|request| request.http_status.is_none()));
+        assert!(report.events.iter().any(|event| event
+            .request
+            .as_ref()
+            .is_some_and(|request| request.phase == RequestPhase::TlsHandshake
+                && request.outcome == RequestOutcome::Failed)));
+        assert!(report.events.iter().any(|event| event
+            .request
+            .as_ref()
+            .is_some_and(|request| request.phase == RequestPhase::ServerResponse
+                && request.outcome == RequestOutcome::Interrupted)));
+        assert!(!report.events.iter().any(|event| event
+            .request
+            .as_ref()
+            .is_some_and(|request| request.phase == RequestPhase::ProxyConnect
+                && request.outcome == RequestOutcome::Confirmed)));
+    }
+
+    #[test]
+    fn response_then_body_failure_retains_the_observed_server_status() {
+        let recorder = recorder();
+        recorder.begin_attempt(1);
+        recorder.waiting_for_response();
+        recorder.response(200, true);
+        recorder.received(10);
+        recorder.written(10);
+        recorder.attempt_failed(&failure(TaskErrorStage::Downloading, "connection reset"));
+        let report = recorder.snapshot();
+        assert_eq!(report.http_status, Some(200));
+        assert!(report
+            .events
+            .iter()
+            .any(|event| event
+                .request
+                .as_ref()
+                .is_some_and(|request| request.phase == RequestPhase::ResponseBody
+                    && request.outcome == RequestOutcome::Failed
+                    && request.http_status == Some(200))));
+        assert!(report
+            .events
+            .iter()
+            .any(|event| event
+                .request
+                .as_ref()
+                .is_some_and(|request| request.phase == RequestPhase::ProxyConnect
+                    && request.outcome == RequestOutcome::Confirmed
+                    && request.http_status.is_none())));
+        assert!(!report.events.iter().any(|event| event
+            .request
+            .as_ref()
+            .is_some_and(|request| request.phase == RequestPhase::ServerResponse
+                && request.outcome == RequestOutcome::Interrupted)));
+    }
+
+    #[test]
+    fn each_response_and_retry_resets_current_network_evidence() {
+        let recorder = recorder();
+        recorder.begin_attempt(1);
+        recorder.waiting_for_response();
+        recorder.response(206, true);
+        recorder.received(10);
+        recorder.body_finished();
+        // A server can cap each range, requiring another send in the same attempt.
+        recorder.waiting_for_response();
+        assert_eq!(recorder.snapshot().http_status, None);
+        recorder.response(206, true);
+        recorder.received(5);
+        recorder.body_finished();
+        let report = recorder.snapshot();
+        let bodies: Vec<_> = report
+            .events
+            .iter()
+            .filter(|event| {
+                event.request.as_ref().is_some_and(|request| {
+                    request.phase == RequestPhase::ResponseBody
+                        && request.outcome == RequestOutcome::Completed
+                })
+            })
+            .collect();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0].message.contains("10 字节"));
+        assert!(bodies[1].message.contains("5 字节"));
+        recorder.begin_attempt(2);
+        recorder.waiting_for_response();
+        recorder.attempt_failed(&failure(TaskErrorStage::Connecting, "connection refused"));
+        let report = recorder.snapshot();
+        assert_eq!(report.http_status, None);
+        assert!(report
+            .events
+            .iter()
+            .filter(|event| event.attempt == 2)
+            .filter_map(|event| event.request.as_ref())
+            .all(|request| request.http_status.is_none()
+                && !(request.phase == RequestPhase::TlsHandshake
+                    && request.outcome == RequestOutcome::Failed)));
+    }
+
+    #[test]
+    fn pausing_before_headers_and_old_event_json_stay_explicit() {
+        let recorder = recorder();
+        recorder.begin_attempt(1);
+        recorder.waiting_for_response();
+        recorder.finish(TaskStatus::Paused, None);
+        assert!(recorder.snapshot().events.iter().any(|event| event
+            .request
+            .as_ref()
+            .is_some_and(|request| request.phase == RequestPhase::ServerResponse
+                && request.outcome == RequestOutcome::Interrupted)));
+        let event: DiagnosticEvent = serde_json::from_value(serde_json::json!({
+            "atMs": 1, "stage": "requesting", "attempt": 1, "message": "收到 HTTP 200 响应头"
+        }))
+        .unwrap();
+        assert!(event.request.is_none());
+    }
 }

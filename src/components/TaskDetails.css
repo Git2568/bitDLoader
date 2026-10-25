@@ -236,9 +236,40 @@
 
 .diagnostic-timeline li {
   display: grid;
-  grid-template-columns: 5rem minmax(7rem, auto) 1fr;
+  grid-template-columns: 5rem minmax(7rem, auto) max-content minmax(0, 1fr);
   gap: 3px 8px;
   padding: 4px 0;
+}
+
+.diagnostic-event-result {
+  display: inline-block;
+  border: 1px solid #dce4ee;
+  border-radius: 3px;
+  padding: 0 4px;
+  color: #708198;
+  font-size: .8rem;
+  white-space: nowrap;
+}
+
+.diagnostic-event-result.confirmed {
+  border-color: #cde3d6;
+  color: #39714f;
+  background: #f0f8f3;
+}
+
+.diagnostic-event-result.failed {
+  border-color: #ecd3ca;
+  color: #a44824;
+  background: #fff5f1;
+}
+
+.diagnostic-event-message {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.diagnostic-event-failed .diagnostic-event-message {
+  color: #9d5544;
 }
 
 .diagnostic-timeline time,
@@ -284,10 +315,10 @@
 
 @media (max-width: 850px) {
   .diagnostic-timeline li {
-    grid-template-columns: 5rem 1fr;
+    grid-template-columns: 5rem minmax(0, 1fr) max-content;
   }
 
-  .diagnostic-timeline li > span:last-child {
-    grid-column: 2;
+  .diagnostic-timeline .diagnostic-event-message {
+    grid-column: 2 / -1;
   }
 }

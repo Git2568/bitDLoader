@@ -1,20 +1,23 @@
 import { useEffect, useId, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import { desktopAvailable, downloadApi, errorMessage } from "../lib/download-api";
+import { normalizeProxyAddress } from "../lib/proxy-settings";
 import { FONT_SIZE_OPTIONS } from "../lib/ui-preferences";
 import type { FontSize } from "../lib/ui-preferences";
 import type { GlobalProxySettings } from "../types/task";
 import Icon from "./Icon";
+import QueueSettingsForm from "./QueueSettingsForm";
 import "./SettingsDialog.css";
 
-const SETTINGS_TABS = [{ value: "interface", label: "界面" }, { value: "network", label: "网络" }] as const;
+const SETTINGS_TABS = [{ value: "interface", label: "界面" }, { value: "downloads", label: "下载" }, { value: "network", label: "网络" }] as const;
 type SettingsTab = typeof SETTINGS_TABS[number]["value"];
 
-export default function SettingsDialog({ fontSize, onFontSizeChange, saveError, onClose }: {
+export default function SettingsDialog({ fontSize, onFontSizeChange, saveError, onClose, onQueueSaved }: {
   fontSize: FontSize;
   onFontSizeChange: (value: FontSize) => void;
   saveError: string;
   onClose: () => void;
+  onQueueSaved: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const mounted = useRef(false);
@@ -31,10 +34,11 @@ export default function SettingsDialog({ fontSize, onFontSizeChange, saveError, 
   const [proxySaving, setProxySaving] = useState(false);
   const [proxyError, setProxyError] = useState("");
   const [proxySaved, setProxySaved] = useState(false);
+  const [queueSaving, setQueueSaving] = useState(false);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const currentIndex = FONT_SIZE_OPTIONS.findIndex((option) => option.value === fontSize);
   const currentLabel = FONT_SIZE_OPTIONS[currentIndex].label;
-  const proxyDisabled = !desktopAvailable || !proxyLoaded || proxyLoading || proxySaving;
+  const proxyDisabled = !desktopAvailable || !proxyLoaded || proxyLoading || proxySaving || queueSaving;
 
   useEffect(() => {
     mounted.current = true;
@@ -66,7 +70,7 @@ export default function SettingsDialog({ fontSize, onFontSizeChange, saveError, 
   }, [loadAttempt]);
 
   function close() {
-    if (!submitting.current) onClose();
+    if (!submitting.current && !queueSaving) onClose();
   }
 
   function selectTab(event: KeyboardEvent<HTMLButtonElement>, index: number) {
@@ -97,14 +101,10 @@ export default function SettingsDialog({ fontSize, onFontSizeChange, saveError, 
     const settings = { ...proxy, address: proxy.address.trim() };
     if (settings.mode === "custom") {
       try {
-        const address = new URL(settings.address);
-        if (!["http:", "https:"].includes(address.protocol) || !address.hostname) throw new Error();
-        if (address.username || address.password) {
-          setProxyError("暂不支持带账号密码的代理地址。");
-          return;
-        }
-      } catch {
-        setProxyError("请输入有效的 HTTP 或 HTTPS 代理地址。");
+        settings.address = normalizeProxyAddress(settings.address);
+      } catch (cause) {
+        setProxyError(errorMessage(cause));
+        document.getElementById(`${proxyId}-address`)?.focus();
         return;
       }
     }
@@ -131,7 +131,7 @@ export default function SettingsDialog({ fontSize, onFontSizeChange, saveError, 
   >
     <header className="settings-header">
       <h2 id={headingId}>设置</h2>
-      <button className="icon-button settings-close" type="button" aria-label="关闭设置" title={proxySaving ? "正在保存" : "关闭设置"} disabled={proxySaving} onClick={close}><Icon name="close" size={20} /></button>
+      <button className="icon-button settings-close" type="button" aria-label="关闭设置" title={proxySaving || queueSaving ? "正在保存" : "关闭设置"} disabled={proxySaving || queueSaving} onClick={close}><Icon name="close" size={20} /></button>
     </header>
     <div className="settings-tabs" role="tablist" aria-label="设置分类">
       {SETTINGS_TABS.map((item, index) => <button
@@ -184,6 +184,10 @@ export default function SettingsDialog({ fontSize, onFontSizeChange, saveError, 
       </div>
       {saveError && <p className="settings-save-error" role="status">{saveError}</p>}
     </div>
+    <div id={`${tabsId}-panel-downloads`} className="settings-content" role="tabpanel" tabIndex={0}
+      aria-labelledby={`${tabsId}-tab-downloads`} hidden={tab !== "downloads"}>
+      <QueueSettingsForm disabled={proxySaving} onSavingChange={setQueueSaving} onSaved={onQueueSaved} />
+    </div>
     <div
       id={`${tabsId}-panel-network`}
       className="settings-content"
@@ -202,18 +206,18 @@ export default function SettingsDialog({ fontSize, onFontSizeChange, saveError, 
             disabled={proxyDisabled}
             onChange={(event) => changeProxy({ ...proxy, mode: event.currentTarget.value as GlobalProxySettings["mode"] })}
           >
-            <option value="system">跟随系统</option>
-            <option value="direct">不使用代理</option>
-            <option value="custom">自定义代理</option>
+            <option value="direct">无代理直接连接</option>
+            <option value="system">跟随系统代理</option>
+            <option value="custom">手动设置代理</option>
           </select>
         </div>
         {proxy.mode === "custom" && <div className="settings-row">
-          <label className="settings-label" htmlFor={`${proxyId}-address`}>代理地址</label>
+          <label className="settings-label" htmlFor={`${proxyId}-address`}>代理 IP:端口</label>
           <input
             id={`${proxyId}-address`}
             className="settings-network-control"
-            type="url"
-            placeholder="http://127.0.0.1:7890"
+            type="text"
+            placeholder="127.0.0.1:7890"
             value={proxy.address}
             disabled={proxyDisabled}
             spellCheck={false}
@@ -222,7 +226,7 @@ export default function SettingsDialog({ fontSize, onFontSizeChange, saveError, 
             onChange={(event) => changeProxy({ ...proxy, address: event.currentTarget.value })}
           />
         </div>}
-        <p id={`${proxyId}-help`} className="settings-note">任务选择“使用全局代理”时生效；正在下载的任务保持原设置。</p>
+        <p id={`${proxyId}-help`} className="settings-note">任务选择“使用程序全局代理”时生效，正在下载的任务保持原设置。手动填写 IP:端口默认使用 HTTP 代理，也可填写 HTTP/HTTPS 地址。</p>
         {!desktopAvailable && <p className="settings-note">当前为浏览器预览，网络设置需在桌面程序中保存。</p>}
         {proxyError && <p className="settings-save-error" role="alert">{proxyError}</p>}
         <div className="settings-network-footer">

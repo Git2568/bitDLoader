@@ -6,6 +6,7 @@ export type RateLimit =
 export type ProxyChoice =
   | { type: "inherit" }
   | { type: "direct" }
+  | { type: "custom"; value: string }
   | { type: "profile"; value: string };
 
 export type TaskStatus =
@@ -52,6 +53,7 @@ export interface TaskSnapshot {
     | { type: "http"; activeConnections: number; rangeSupported: boolean | null }
     | { type: "bt"; metadataReady: boolean; connectedPeers: number; seeding: "inactive" | "seeding" | "paused" };
   lastError: TaskError | null;
+  resume?: { durableBytes: number; canResume: boolean; reason: string | null } | null;
   revision: number;
   createdAtMs: number;
   updatedAtMs: number;
@@ -59,7 +61,7 @@ export interface TaskSnapshot {
 
 export type DiagnosticStage =
   | "queued" | "requesting" | "downloading" | "retry_wait" | "saving"
-  | "verifying" | "completed" | "failed" | "cancelled" | "interrupted";
+  | "verifying" | "completed" | "failed" | "cancelled" | "paused" | "interrupted";
 
 export interface DiagnosticMetrics {
   completedBytes: number;
@@ -91,6 +93,13 @@ export interface DiagnosticEvent {
   stage: DiagnosticStage;
   attempt: number;
   message: string;
+  request?: RequestEvent | null;
+}
+
+export interface RequestEvent {
+  phase: "request" | "proxy_connect" | "tls_handshake" | "server_response" | "response_body" | "response_validation";
+  outcome: "started" | "received" | "confirmed" | "completed" | "failed" | "interrupted" | "unobserved" | "not_applicable";
+  httpStatus: number | null;
 }
 
 export interface DiagnosticFinding {
@@ -128,13 +137,23 @@ export interface TaskPage { items: TaskSnapshot[]; total: number; offset: number
 export interface ParsedDownloadInput { protocol: "http" | "bt"; url: string; suggestedName: string }
 export interface DownloadDefaults { directory: string; maxRetries: number }
 
+export interface QueueSettings { maxConcurrentDownloads: number }
+export interface DownloadQueue extends QueueSettings { running: TaskSnapshot[]; waiting: TaskSnapshot[] }
+export interface BatchResult { changed: number; skipped: number; failed: number; errors: string[] }
+export interface PartialExport { path: string; exportedBytes: number; totalBytes: number | null }
+
 export interface GlobalProxySettings {
   mode: "system" | "direct" | "custom";
   address: string;
 }
 
-export const isTerminal = (status: TaskStatus) => ["completed", "cancelled", "failed"].includes(status);
+export const isTerminal = (status: TaskStatus) => ["completed", "cancelled", "failed", "paused"].includes(status);
 export const isActive = (status: TaskStatus) => ["queued", "preparing", "downloading", "verifying", "pausing", "cancelling"].includes(status);
+export const canPauseTask = (task: TaskSnapshot) => task.spec.protocol.type === "http" && ["queued", "preparing", "downloading", "verifying"].includes(task.status);
+export const canResumeTask = (task: TaskSnapshot) => task.spec.protocol.type === "http" && ["paused", "failed"].includes(task.status) && (task.resume ? task.resume.canResume : task.progress.completedBytes === 0);
+export const canExportIncomplete = (task: TaskSnapshot) => task.spec.protocol.type === "http"
+  && ["queued", "preparing", "downloading", "verifying", "pausing", "paused", "failed"].includes(task.status)
+  && Math.max(task.progress.completedBytes, task.resume?.durableBytes ?? 0) > 0;
 
 export function taskName(task: TaskSnapshot): string {
   if (task.spec.target.name) return task.spec.target.name;

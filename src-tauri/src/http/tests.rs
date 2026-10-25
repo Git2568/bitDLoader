@@ -47,6 +47,8 @@ fn no_clobber_preserves_existing_file_and_chooses_next_name() {
         "file.txt",
         FileConflictPolicy::Rename,
         &CancellationToken::new(),
+        &TaskId::new("persist-test"),
+        None,
     )
     .unwrap();
     assert_eq!(name, "file (1).txt");
@@ -69,6 +71,8 @@ fn fail_on_conflict_cleans_its_own_temporary_file() {
         "file.txt",
         FileConflictPolicy::Fail,
         &CancellationToken::new(),
+        &TaskId::new("persist-test"),
+        None,
     );
     assert!(matches!(
         result,

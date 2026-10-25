@@ -14,19 +14,24 @@ for /f "delims=" %%N in ('where npm.cmd 2^>nul') do if not defined NPM_CMD set "
 where node.exe >nul 2>nul
 if errorlevel 1 (
   echo ERROR: node.exe was not found on PATH. Install Node.js or configure PATH.
+  echo Add the directory containing node.exe and npm.cmd to your Windows user PATH.
   set "RC=1"
+  pause
   goto :finish
 )
 where npm.cmd >nul 2>nul
 if errorlevel 1 (
   echo ERROR: npm.cmd was not found on PATH. Install npm with Node.js or configure PATH.
+  echo Add the directory containing npm.cmd to your Windows user PATH.
   set "RC=1"
+  pause
   goto :finish
 )
 where cargo.exe >nul 2>nul
 if errorlevel 1 (
   echo ERROR: cargo.exe was not found on PATH. Install Rust and Cargo or configure PATH.
   set "RC=1"
+  pause
   goto :finish
 )
 

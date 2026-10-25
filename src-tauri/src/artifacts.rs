@@ -38,9 +38,9 @@ struct OwnedFile {
     identity: FileIdentity,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "platform", rename_all = "snake_case", deny_unknown_fields)]
-enum FileIdentity {
+pub(crate) enum FileIdentity {
     Windows {
         volume: u32,
         index: u64,
@@ -75,6 +75,58 @@ impl ArtifactStore {
         remember_directory(&mut manifest, item.path.parent().unwrap().to_path_buf())?;
         add_owned(&mut manifest, item)?;
         self.save(id, &manifest)
+    }
+
+    /// Called only after all writers stop. Never delete an output or a
+    /// same-named replacement using a checkpoint path alone.
+    pub(crate) fn discard_temporary(&self, id: &TaskId, path: &Path) -> Result<(), TaskError> {
+        let _guard = self.lock.lock().map_err(|_| failure("文件记录暂不可用"))?;
+        let Some(mut manifest) = self.load(id)? else {
+            return Err(failure("缺少临时文件归属记录"));
+        };
+        if !path
+            .file_name()
+            .is_some_and(|name| is_temporary_name(name, id))
+        {
+            return Err(failure("拒绝清理非任务临时文件"));
+        }
+        let owned = manifest
+            .owned
+            .iter()
+            .find(|item| item.path == path)
+            .ok_or_else(|| failure("临时文件不属于当前任务"))?;
+        match identity_at(path)? {
+            None => {}
+            Some(identity) if identity == owned.identity => {
+                fs::remove_file(path)
+                    .map_err(|_| failure("临时文件清理失败，可通过删除任务及文件重试"))?;
+            }
+            _ => return Err(failure("临时文件已被替换，拒绝清理")),
+        }
+        prune_missing(&mut manifest)?;
+        self.save(id, &manifest)
+    }
+
+    pub(crate) fn verify_temporary(
+        &self,
+        id: &TaskId,
+        path: &Path,
+        file: &File,
+    ) -> Result<(), TaskError> {
+        let _guard = self.lock.lock().map_err(|_| failure("文件记录暂不可用"))?;
+        let manifest = self
+            .load(id)?
+            .ok_or_else(|| failure("缺少临时文件归属记录"))?;
+        let identity = file_identity(file)?;
+        if !manifest
+            .owned
+            .iter()
+            .any(|item| item.path == path && item.identity == identity)
+            || identity_at(path)?.as_ref() != Some(&identity)
+        {
+            return Err(failure("临时文件归属或实际路径已变化，拒绝恢复"));
+        }
+        Ok(())
     }
 
     pub fn prepare_output(&self, id: &TaskId, path: &Path, file: &File) -> Result<(), TaskError> {
@@ -390,7 +442,7 @@ fn identity_at(path: &Path) -> Result<Option<FileIdentity>, TaskError> {
 }
 
 #[cfg(windows)]
-fn file_identity(file: &File) -> Result<FileIdentity, TaskError> {
+pub(crate) fn file_identity(file: &File) -> Result<FileIdentity, TaskError> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
@@ -419,7 +471,7 @@ fn file_identity(file: &File) -> Result<FileIdentity, TaskError> {
 }
 
 #[cfg(unix)]
-fn file_identity(file: &File) -> Result<FileIdentity, TaskError> {
+pub(crate) fn file_identity(file: &File) -> Result<FileIdentity, TaskError> {
     use std::os::unix::fs::MetadataExt;
     let metadata = file
         .metadata()
@@ -439,7 +491,7 @@ fn file_identity(file: &File) -> Result<FileIdentity, TaskError> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn file_identity(_: &File) -> Result<FileIdentity, TaskError> {
+pub(crate) fn file_identity(_: &File) -> Result<FileIdentity, TaskError> {
     Err(failure("当前系统不支持确认文件归属"))
 }
 

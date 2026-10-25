@@ -16,6 +16,10 @@
   --sidebar-width: max(220px, 13.75rem);
 }
 
+.queue-section + .queue-section { margin-top: 1rem; }
+.queue-empty { padding: 1rem 1.5rem; color: var(--muted); }
+.queue-actions { flex-wrap: wrap; }
+
 :root[data-font-size="small"] {
   font-size: 10px;
 }

@@ -1,11 +1,15 @@
 import { useEffect, useId, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { desktopAvailable, downloadApi, errorMessage } from "../lib/download-api";
+import { HttpHeadersError, isHttpForbidden, parseHttpHeaders, splitHttpHeaders } from "../lib/http-headers";
+import { taskProxyChoice } from "../lib/proxy-settings";
 import { formatBytes, isActive, taskName } from "../types/task";
-import type { HttpHeader, RateLimit, TaskSnapshot, TaskSpec } from "../types/task";
+import type { HttpHeader, ProxyChoice, RateLimit, TaskSnapshot, TaskSpec } from "../types/task";
 import DownloadOptionsLayout from "./DownloadOptionsLayout";
 import type { OptionsTab } from "./DownloadOptionsLayout";
 import Icon from "./Icon";
+import HttpRefererField from "./HttpRefererField";
+import TaskProxyFields from "./TaskProxyFields";
 import "./TaskOptionsDialog.css";
 
 type LimitMode = RateLimit["type"];
@@ -38,6 +42,8 @@ export default function TaskOptionsDialog({ task, readOnly = false, onClose, onS
   const [openedReadOnly] = useState(readOnly || !["failed", "cancelled", "paused"].includes(task.status));
   const baseline = original.spec;
   const http = baseline.protocol.type === "http" ? baseline.protocol : null;
+  const [initialHeaders] = useState(() => splitHttpHeaders(http?.options.headers ?? []));
+  const [accessRefused] = useState(http !== null && isHttpForbidden(original.lastError));
   const initialRate = initialLimit(baseline.options.downloadLimit);
   const [url, setUrl] = useState(http?.url ?? "");
   const [directory, setDirectory] = useState(baseline.target.directory);
@@ -47,11 +53,13 @@ export default function TaskOptionsDialog({ task, readOnly = false, onClose, onS
   const [limit, setLimit] = useState(initialRate.value);
   const [unit, setUnit] = useState(initialRate.unit);
   const [proxy, setProxy] = useState(baseline.options.proxy.type);
+  const [proxyAddress, setProxyAddress] = useState(baseline.options.proxy.type === "custom" ? baseline.options.proxy.value : "");
   const [retries, setRetries] = useState(http?.options.maxRetries?.toString() ?? "");
-  const [headers, setHeaders] = useState(http?.options.headers.map((header) => `${header.name}: ${header.value}`).join("\n") ?? "");
+  const [headers, setHeaders] = useState(initialHeaders.custom);
+  const [referer, setReferer] = useState(initialHeaders.referer);
   const [algorithm, setAlgorithm] = useState<ChecksumMode>(baseline.checksum?.algorithm ?? "none");
   const [hash, setHash] = useState(baseline.checksum?.expected ?? "");
-  const [tab, setTab] = useState<OptionsTab>("basic");
+  const [tab, setTab] = useState<OptionsTab>(accessRefused ? "advanced" : "basic");
   const [error, setError] = useState("");
   const [errorField, setErrorField] = useState("");
   const [busy, setBusy] = useState(false);
@@ -64,6 +72,7 @@ export default function TaskOptionsDialog({ task, readOnly = false, onClose, onS
   useEffect(() => {
     const element = dialog.current;
     element?.showModal();
+    if (accessRefused && !openedReadOnly && !readOnly && desktopAvailable) document.getElementById(`${fieldId}-referer`)?.focus();
     return () => element?.close();
   }, []);
 
@@ -137,31 +146,24 @@ export default function TaskOptionsDialog({ task, readOnly = false, onClose, onS
       }
       downloadLimit = { type: "bytes_per_second", value: Math.floor(bytesPerSecond) };
     }
-    if (proxy === "profile") { validationError("当前版本不支持自定义代理配置，请选择系统代理或直接连接。", "download", "proxy"); return; }
+    let taskProxy: ProxyChoice;
+    try { taskProxy = taskProxyChoice(proxy, proxyAddress); }
+    catch (cause) { validationError(errorMessage(cause), "download", proxy === "custom" ? "proxy-address" : "proxy"); return; }
     const retryCount = retries.trim() ? Number(retries) : null;
     if (retryCount !== null && (!Number.isInteger(retryCount) || retryCount < 0 || retryCount > 10)) {
       validationError("重试次数应为 0 到 10 之间的整数，留空继承默认设置。", "advanced", "retries"); return;
     }
 
-    const requestHeaders: HttpHeader[] = [];
-    const encoder = new TextEncoder();
-    let headerBytes = 0;
-    for (const [index, line] of headers.split(/\r?\n/).entries()) {
-      if (!line.trim()) continue;
-      const colon = line.indexOf(":");
-      const headerName = line.slice(0, colon).trim();
-      const headerValue = line.slice(colon + 1).trim();
-      if (colon < 1 || !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(headerName) || /[\x00-\x08\x0a-\x1f\x7f]/.test(headerValue)) {
-        validationError(`第 ${index + 1} 行请求头格式有误，请使用 Name: Value。`, "advanced", "headers"); return;
-      }
-      if (["range", "host", "content-length", "transfer-encoding", "accept-encoding"].includes(headerName.toLowerCase())) {
-        validationError(`请求头 ${headerName} 由下载引擎管理，请移除该项。`, "advanced", "headers"); return;
-      }
-      headerBytes += encoder.encode(headerName).length + encoder.encode(headerValue).length;
-      requestHeaders.push({ name: headerName, value: headerValue });
-      if (requestHeaders.length > 64 || headerBytes > 32768) {
-        validationError("请求头最多 64 项，总大小不能超过 32 KiB。", "advanced", "headers"); return;
-      }
+    let requestHeaders: HttpHeader[];
+    try {
+      const parsedHeaders = parseHttpHeaders(headers, referer);
+      // Keep the exact persisted order when headers were not edited; request
+      // fingerprints must not change just from opening and saving this form.
+      requestHeaders = headers === initialHeaders.custom && referer === initialHeaders.referer
+        ? http.options.headers : parsedHeaders;
+    }
+    catch (cause) {
+      validationError(errorMessage(cause), "advanced", cause instanceof HttpHeadersError ? cause.field : "headers"); return;
     }
     const cleanHash = hash.trim().toLowerCase();
     if (algorithm !== "none" && cleanHash && !new RegExp(`^[a-f0-9]{${algorithm === "md5" ? 32 : 64}}$`).test(cleanHash)) {
@@ -171,7 +173,7 @@ export default function TaskOptionsDialog({ task, readOnly = false, onClose, onS
     const spec: TaskSpec = {
       ...baseline,
       target: { directory: directory.trim(), name: cleanName || null },
-      options: { ...baseline.options, downloadLimit, proxy: { type: proxy }, fileConflict: conflict },
+      options: { ...baseline.options, downloadLimit, proxy: taskProxy, fileConflict: conflict },
       protocol: { ...http, url: cleanUrl, options: { ...http.options, headers: requestHeaders, maxRetries: retryCount } },
       checksum: algorithm !== "none" && cleanHash ? { algorithm, expected: cleanHash } : null,
     };
@@ -181,11 +183,12 @@ export default function TaskOptionsDialog({ task, readOnly = false, onClose, onS
       onSaved(await downloadApi.updateOptions(original.id, spec, original.revision));
     } catch (cause) {
       const message = errorMessage(cause);
-      if (/请求头/.test(message)) validationError(message, "advanced", "headers");
+      if (/来源网页|Referer/.test(message)) validationError(message, "advanced", "referer");
+      else if (/请求头/.test(message)) validationError(message, "advanced", "headers");
       else if (/重试|maxRetries/.test(message)) validationError(message, "advanced", "retries");
       else if (/校验/.test(message)) validationError(message, "basic", algorithm === "none" ? "checksum" : "hash");
       else if (/输出名称|文件名/.test(message)) validationError(message, "basic", "name");
-      else if (/代理|Proxy/.test(message)) validationError(message, "download", "proxy");
+      else if (/代理|Proxy/.test(message)) validationError(message, "download", proxy === "custom" ? "proxy-address" : "proxy");
       else if (/限速/.test(message)) validationError(message, "download", "limit-mode");
       else if (/目录/.test(message)) validationError(message, undefined, "directory");
       else if (/URL|链接|主机名/.test(message)) validationError(message, undefined, "url");
@@ -223,10 +226,13 @@ export default function TaskOptionsDialog({ task, readOnly = false, onClose, onS
         </>}
         {tab === "download" && <>
           <div className="download-options-row"><label htmlFor={`${fieldId}-limit-mode`}>下载限速</label><div className="download-options-limit"><select id={`${fieldId}-limit-mode`} value={limitMode} disabled={locked} onChange={(event) => setLimitMode(event.target.value as LimitMode)}><option value="inherit">继承默认设置</option><option value="unlimited">不限速</option><option value="bytes_per_second">自定义上限</option></select>{limitMode === "bytes_per_second" && <><input id={`${fieldId}-limit`} aria-label="下载速度上限" type="number" min="0.001" step="any" inputMode="decimal" value={limit} readOnly={locked} onChange={(event) => setLimit(event.target.value)} /><select aria-label="限速单位" value={unit} disabled={locked} onChange={(event) => setUnit(event.target.value)}><option value="1048576">MiB/s</option><option value="1024">KiB/s</option><option value="1">B/s</option></select></>}</div></div>
-          <div className="download-options-row"><label htmlFor={`${fieldId}-proxy`}>网络代理</label><select id={`${fieldId}-proxy`} value={proxy} disabled={locked} onChange={(event) => setProxy(event.target.value as typeof proxy)}><option value="inherit">使用全局代理设置</option><option value="direct">直接连接</option>{proxy === "profile" && <option value="profile">自定义配置（当前版本不支持）</option>}</select></div>
+          <TaskProxyFields id={`${fieldId}-proxy`} mode={proxy} address={proxyAddress} onModeChange={setProxy} onAddressChange={setProxyAddress} disabled={locked} />
           {bt && <div className="download-options-row"><label htmlFor={`${fieldId}-upload`}>上传限速</label><input id={`${fieldId}-upload`} value={describeLimit(bt.options.uploadLimit)} readOnly /></div>}
         </>}
         {tab === "advanced" && http && <>
+          {accessRefused && <p className="download-options-note" role="status">上次请求被服务器拒绝（HTTP 403）。可填写或核对来源网页；若仍失败，请检查登录信息和链接有效期。</p>}
+          <HttpRefererField id={`${fieldId}-referer`} value={referer} onChange={setReferer} disabled={locked} />
+          {referer !== initialHeaders.referer && task.resume && <p className="download-options-note">修改来源网页会使已有断点失效。保存后需从头重新下载，原临时文件可随任务清理。</p>}
           <div className="download-options-row"><label htmlFor={`${fieldId}-retries`}>最大重试次数</label><input id={`${fieldId}-retries`} type="number" min="0" max="10" step="1" value={retries} readOnly={locked} onChange={(event) => setRetries(event.target.value)} placeholder="继承默认设置；0 表示不重试" /></div>
           <div className="download-options-row task-options-headers"><label htmlFor={`${fieldId}-headers`}>自定义请求头</label><div className="download-options-control"><textarea id={`${fieldId}-headers`} className="mono" rows={3} value={headers} readOnly={locked} onChange={(event) => setHeaders(event.target.value)} spellCheck={false} autoComplete="off" placeholder="Referer: https://example.com" /><p className="download-options-note">可选，每行 Name: Value。</p></div></div>
         </>}

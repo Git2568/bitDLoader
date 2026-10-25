@@ -3,11 +3,12 @@ import { formatBytes, taskName } from "../types/task";
 import type { TaskSnapshot, TaskStatus } from "../types/task";
 import TaskDetails from "./TaskDetails";
 import Icon from "./Icon";
+import HttpAccessHelp from "./HttpAccessHelp";
 import "./TaskInfoDialog.css";
 
 const statusLabels: Record<TaskStatus, string> = {
   queued: "等待下载", preparing: "正在连接", downloading: "下载中", pausing: "正在暂停",
-  paused: "上次下载已中断", verifying: "正在校验", completed: "已完成", cancelling: "正在取消", cancelled: "已取消", failed: "下载失败",
+  paused: "已暂停", verifying: "正在校验", completed: "已完成", cancelling: "正在取消", cancelled: "已取消", failed: "下载失败",
 };
 
 function savedFilePath(task: TaskSnapshot): string | null {
@@ -19,7 +20,12 @@ function savedFilePath(task: TaskSnapshot): string | null {
   return `${directory}${/[\\/]$/.test(directory) ? "" : separator}${task.spec.target.name}`;
 }
 
-export default function TaskInfoDialog({ task, onClose }: { task: TaskSnapshot; onClose: () => void }) {
+export default function TaskInfoDialog({ task, editDisabled = false, onEditSource, onClose }: {
+  task: TaskSnapshot;
+  editDisabled?: boolean;
+  onEditSource?: () => void;
+  onClose: () => void;
+}) {
   const dialog = useRef<HTMLDialogElement>(null);
   const headingId = useId();
   const protocol = task.spec.protocol;
@@ -45,6 +51,7 @@ export default function TaskInfoDialog({ task, onClose }: { task: TaskSnapshot; 
       {actualFile && <div><dt>已保存文件</dt><dd>{actualFile}</dd></div>}
       {task.spec.checksum && <div><dt>完整性校验</dt><dd>{task.spec.checksum.algorithm === "md5" ? "MD5" : "SHA-256"}{protocol.type === "http" && task.status === "completed" ? " · 校验通过" : " · 已设置"}</dd></div>}
     </dl>
+    <HttpAccessHelp task={task} disabled={editDisabled} onEdit={onEditSource} />
     <TaskDetails task={task} />
     <div className="task-info-footer"><button className="button secondary" type="button" onClick={onClose}>关闭</button></div>
   </dialog>;

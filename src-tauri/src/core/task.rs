@@ -114,6 +114,8 @@ pub enum ProxyChoice {
     #[default]
     Inherit,
     Direct,
+    /// A task-owned HTTP(S) proxy endpoint, independent of global settings.
+    Custom(String),
     /// 引用单独保存的代理配置 ID。
     Profile(String),
 }
@@ -269,6 +271,8 @@ pub enum TaskErrorCode {
     Network,
     Timeout,
     Protocol,
+    /// HTTP 403 access refusal, distinct from content or checkpoint corruption.
+    HttpForbidden,
     Storage,
     Integrity,
     Internal,
@@ -287,6 +291,15 @@ pub enum TaskErrorStage {
     Seeding,
 }
 
+/// Lightweight recovery capability; the durable file checkpoint is stored separately.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeInfo {
+    pub durable_bytes: u64,
+    pub can_resume: bool,
+    pub reason: Option<String>,
+}
+
 /// 可序列化的任务快照。运行时句柄和恢复结构位于其他模型中。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -297,6 +310,8 @@ pub struct TaskSnapshot {
     pub progress: TaskProgress,
     pub protocol: ProtocolStatus,
     pub last_error: Option<TaskError>,
+    #[serde(default)]
+    pub resume: Option<ResumeInfo>,
     pub revision: u64,
     #[serde(default)]
     pub created_at_ms: u64,
@@ -334,6 +349,7 @@ impl TaskSnapshot {
             progress: TaskProgress::default(),
             protocol,
             last_error: None,
+            resume: None,
             revision: 0,
             created_at_ms: now,
             updated_at_ms: now,

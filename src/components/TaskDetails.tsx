@@ -1,20 +1,71 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { downloadApi, errorMessage } from "../lib/download-api";
 import { formatBytes, isActive } from "../types/task";
-import type { DiagnosticStage, SpeedSample, TaskDiagnostics, TaskError, TaskSnapshot, TaskStatus } from "../types/task";
+import type { DiagnosticEvent, DiagnosticStage, RequestEvent, SpeedSample, TaskDiagnostics, TaskError, TaskSnapshot, TaskStatus } from "../types/task";
 import "./TaskDetails.css";
 
 const stageLabels: Record<DiagnosticStage, string> = {
   queued: "排队", requesting: "请求与等待响应", downloading: "传输", retry_wait: "等待重试",
   saving: "保存文件", verifying: "完整性校验", completed: "已完成", failed: "失败",
-  cancelled: "已取消", interrupted: "过程记录中断",
+  cancelled: "已取消", paused: "已暂停", interrupted: "过程记录中断",
 };
 const errorStageLabels: Record<string, string> = {
   preparing: "准备任务", connecting: "请求与等待响应", downloading: "传输", writing: "文件写入",
   verifying: "完整性校验", restoring: "恢复任务", seeding: "做种",
 };
 const certaintyLabels = { confirmed: "已确认", suspected: "疑似", unknown: "证据不足" };
-const proxyLabels: Record<string, string> = { inherit: "继承全局设置", system: "跟随系统", custom: "自定义代理", direct: "直连" };
+const proxyLabels: Record<string, string> = {
+  inherit: "使用程序全局代理（尚未解析）", system: "跟随系统代理", custom: "手动代理（旧记录）",
+  global_custom: "全局手动代理", task_custom: "任务手动代理", direct: "无代理直连",
+};
+const requestPhaseLabels: Record<RequestEvent["phase"], string> = {
+  request: "建立连接 / 请求", proxy_connect: "代理 CONNECT", tls_handshake: "TLS 握手",
+  server_response: "下载服务器响应", response_body: "响应体传输", response_validation: "续传响应核验",
+};
+const requestOutcomeLabels: Record<RequestEvent["outcome"], string> = {
+  started: "开始", received: "已响应", confirmed: "已确认通过", completed: "读取结束",
+  failed: "失败", interrupted: "中断", unobserved: "未采集", not_applicable: "不适用",
+};
+
+function requestEvent(event: DiagnosticEvent): RequestEvent | null {
+  if (event.request) return event.request;
+  // This exact legacy message was emitted only for download response headers.
+  const oldResponse = /^收到 HTTP ([1-5]\d{2}) 响应头$/.exec(event.message);
+  return oldResponse ? { phase: "server_response", outcome: "received", httpStatus: Number(oldResponse[1]) } : null;
+}
+
+function latestRequestEvent(report: TaskDiagnostics, phase: RequestEvent["phase"]): RequestEvent | null {
+  for (let index = report.events.length - 1; index >= 0; index -= 1) {
+    const event = report.events[index];
+    const request = requestEvent(event);
+    if (event.attempt === report.attempt && request?.phase === phase) return request;
+  }
+  return null;
+}
+
+function requestBadge(request: RequestEvent): string {
+  if (request.phase === "server_response") {
+    if (request.httpStatus !== null) return `HTTP ${request.httpStatus}`;
+    if (request.outcome === "interrupted") return "未收到响应";
+  }
+  const label = requestOutcomeLabels[request.outcome];
+  return request.httpStatus === null ? label : `${label} · HTTP ${request.httpStatus}`;
+}
+
+function eventTone(event: DiagnosticEvent): string {
+  const request = requestEvent(event);
+  if (!request) return event.stage === "failed" || event.stage === "interrupted" || event.message.startsWith("本次请求失败") ? "failed" : "neutral";
+  if (request.outcome === "failed" || request.outcome === "interrupted" || (request.httpStatus !== null && request.httpStatus >= 400)) return "failed";
+  if (["confirmed", "completed", "received"].includes(request.outcome)) return "confirmed";
+  return "neutral";
+}
+
+function connectionSummary(request: RequestEvent | null): string {
+  if (!request) return "未单独记录";
+  if (request.outcome === "confirmed") return request.phase === "proxy_connect"
+    ? "由下载响应确认通过；原始状态码未采集" : "由 HTTPS 响应确认通过";
+  return requestOutcomeLabels[request.outcome];
+}
 
 function duration(ms: number): string {
   if (!Number.isFinite(ms) || ms < 0) return "未知";
@@ -36,7 +87,7 @@ function speed(bytes: number): string { return `${formatBytes(bytes)}/s`; }
 
 function isSettled(report: TaskDiagnostics | null, status: TaskStatus): boolean {
   if (!report) return true;
-  if (!isActive(status) && report.stage === "interrupted" && report.finishedAtMs !== null) return true;
+  if (!isActive(status) && report.finishedAtMs !== null) return true;
   if (status === "paused") return report.stage === "interrupted" || report.finishedAtMs !== null;
   return report.stage === status && report.finishedAtMs !== null;
 }
@@ -186,6 +237,8 @@ function DiagnosticPanel({ task }: { task: TaskSnapshot }) {
   const metrics = report?.metrics;
   const hasTransferData = Boolean(metrics && metrics.receivedBytes > 0 && metrics.transferredBytes > 0);
   const lastError = report?.lastError ?? task.lastError;
+  const tunnel = report ? latestRequestEvent(report, "proxy_connect") : null;
+  const tls = report ? latestRequestEvent(report, "tls_handshake") : null;
   const timings = metrics ? [
     ["排队", metrics.queueMs], ["请求 / 等响应", metrics.requestMs], ["网络读取等待", metrics.networkWaitMs],
     ["文件写入", metrics.writeMs], ["限速等待", metrics.rateLimitMs], ["文件保存", metrics.saveMs],
@@ -200,12 +253,14 @@ function DiagnosticPanel({ task }: { task: TaskSnapshot }) {
       <dl className="diagnostic-facts">
         <div><dt>当前阶段</dt><dd>{stageLabels[report.stage]}</dd></div>
         <div><dt>{report.finishedAtMs === null ? "本阶段耗时" : "本轮总耗时"}</dt><dd>{duration(clock - (report.finishedAtMs === null ? report.stageStartedAtMs : report.startedAtMs))}</dd></div>
-        <div><dt>HTTP 响应</dt><dd>{report.httpStatus ?? "尚未收到"}</dd></div>
+        <div><dt>下载服务器 HTTP</dt><dd>{report.httpStatus !== null ? `HTTP ${report.httpStatus}` : report.attempt === 0 ? "尚未发起请求" : report.finishedAtMs === null ? "等待响应" : "未收到响应"}</dd></div>
+        <div><dt>代理 CONNECT</dt><dd>{connectionSummary(tunnel)}</dd></div>
+        <div><dt>TLS 握手</dt><dd>{connectionSummary(tls)}</dd></div>
         <div><dt>请求尝试 / 自动重试</dt><dd>{report.attempt === 0 ? "尚未发起" : `第 ${report.attempt} 次`} · {report.retryCount} / {report.maxRetries} 次重试</dd></div>
         <div><dt>活动连接</dt><dd>{report.activeConnections}</dd></div>
         <div><dt>最后收到数据</dt><dd>{report.lastDataAtMs === null ? "尚未收到" : time(report.lastDataAtMs)}</dd></div>
         <div><dt>{report.finishedAtMs === null ? "距最后数据" : "结束时距最后数据"}</dt><dd>{report.lastDataAtMs === null ? "尚未收到数据" : duration(Math.max(0, clock - report.lastDataAtMs))}</dd></div>
-        <div><dt>限速 / 代理</dt><dd>{report.limitBytesPerSec === null ? "未限速" : speed(report.limitBytesPerSec)} / {proxyLabels[report.proxyMode] ?? report.proxyMode}</dd></div>
+        <div><dt>限速 / 本轮代理模式</dt><dd>{report.limitBytesPerSec === null ? "未限速" : speed(report.limitBytesPerSec)} / {proxyLabels[report.proxyMode] ?? report.proxyMode}</dd></div>
       </dl>
 
       <section className="diagnostic-section" aria-label="速度与传输统计">
@@ -239,10 +294,15 @@ function DiagnosticPanel({ task }: { task: TaskSnapshot }) {
 
       <details className="diagnostic-timeline">
         <summary>过程时间线（最近 {Math.min(report.events.length, 100)} 条）</summary>
-        {report.events.length === 0 ? <p className="diagnostic-note">暂无过程事件。</p> : <ol>{report.events.slice(-100).map((event, index) => <li key={`${event.atMs}-${index}`}>
+        <p className="diagnostic-note">HTTP 状态区分下载响应与代理隧道；未采集的阶段保持未知。确认通过的握手事件以收到下载响应的时刻记录。</p>
+        {report.events.length === 0 ? <p className="diagnostic-note">暂无过程事件。</p> : <ol>{report.events.slice(-100).map((event, index) => {
+          const request = requestEvent(event);
+          return <li key={`${event.atMs}-${index}`} className={`diagnostic-event-${eventTone(event)}`}>
           <time dateTime={new Date(event.atMs).toISOString()} title={fullTime(event.atMs)}>{time(event.atMs)}</time>
-          <span className="diagnostic-event-stage">{stageLabels[event.stage]}{event.attempt > 0 ? ` · 第 ${event.attempt} 次` : ""}</span><span>{event.message}</span>
-        </li>)}</ol>}
+          <span className="diagnostic-event-stage">{request ? requestPhaseLabels[request.phase] : stageLabels[event.stage]}{event.attempt > 0 ? ` · 第 ${event.attempt} 次` : ""}</span>
+          <span>{request && <span className={`diagnostic-event-result ${eventTone(event)}`}>{requestBadge(request)}</span>}</span>
+          <span className="diagnostic-event-message">{event.message}</span>
+        </li>; })}</ol>}
       </details>
       <p className="diagnostic-note diagnostic-storage-note">本轮过程记录保存在本机；最多保留最近 300 个速度采样与 100 条事件。手动重试会开始新一轮记录。</p>
     </>}

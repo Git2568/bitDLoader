@@ -256,7 +256,7 @@ async fn manager_creates_persists_and_pages_a_completed_download() {
     let directory = tempfile::tempdir().unwrap();
     let destination = directory.path().join("new-downloads");
     let store = Arc::new(TaskStore::new(directory.path().join("cache")).unwrap());
-    let manager = Arc::new(TaskManager::new(store.clone(), Arc::new(|_| {})));
+    let manager = Arc::new(TaskManager::new(store.clone(), Arc::new(|_| {})).unwrap());
     let created = manager
         .create(CreateTaskRequest {
             spec: specification(url, &destination),

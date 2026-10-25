@@ -21,7 +21,9 @@ use crate::core::{
 use crate::diagnostics::{
     DiagnosticEvent, DiagnosticFinding, DiagnosticStage, FindingCertainty, TaskDiagnostics,
 };
+use crate::http::resume::{store_error, Checkpoint};
 use crate::network_settings::GlobalProxySettings;
+use crate::queue_settings::QueueSettings;
 
 /// 一页任务历史记录。
 #[derive(Debug, Clone, Serialize)]
@@ -45,6 +47,7 @@ pub struct TaskStore {
 struct Settings {
     last_directory: Option<PathBuf>,
     proxy: GlobalProxySettings,
+    queue: QueueSettings,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -81,6 +84,68 @@ impl TaskStore {
 
     pub fn artifacts(&self) -> &Arc<ArtifactStore> {
         &self.artifacts
+    }
+
+    pub(crate) fn load_resume(&self, id: &TaskId) -> Result<Option<Checkpoint>, TaskError> {
+        validate_id(id)?;
+        let _guard = self.lock.lock().map_err(|_| poisoned())?;
+        self.load_resume_locked(id)
+    }
+
+    fn load_resume_locked(&self, id: &TaskId) -> Result<Option<Checkpoint>, TaskError> {
+        let path = self.resume_path(id);
+        let file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(storage_error("读取恢复断点失败", error)),
+        };
+        if file
+            .metadata()
+            .map_err(|e| storage_error("读取断点信息失败", e))?
+            .len()
+            > 64 * 1024
+        {
+            return Err(store_error("恢复断点过大，请重新下载"));
+        }
+        let checkpoint: Checkpoint =
+            serde_json::from_reader(file).map_err(|_| store_error("恢复断点损坏，请重新下载"))?;
+        if checkpoint.task_id != *id || checkpoint.version != 1 {
+            return Err(store_error("恢复断点与任务不匹配，请重新下载"));
+        }
+        Ok(Some(checkpoint))
+    }
+
+    pub(crate) fn save_resume(&self, checkpoint: &Checkpoint) -> Result<(), TaskError> {
+        validate_id(&checkpoint.task_id)?;
+        let _guard = self.lock.lock().map_err(|_| poisoned())?;
+        if !self.task_path(&checkpoint.task_id).is_file() {
+            return Err(store_error("任务已删除，停止保存恢复断点"));
+        }
+        if let Some(previous) = self.load_resume_locked(&checkpoint.task_id)? {
+            if previous.generation != checkpoint.generation {
+                return Err(store_error("下载内容代次已变化，拒绝旧断点"));
+            }
+            if previous.sequence >= checkpoint.sequence {
+                return Ok(());
+            }
+        }
+        atomic_json(&self.resume_path(&checkpoint.task_id), checkpoint)
+    }
+
+    pub(crate) fn clear_resume(&self, id: &TaskId) -> Result<(), TaskError> {
+        validate_id(id)?;
+        let _guard = self.lock.lock().map_err(|_| poisoned())?;
+        match fs::remove_file(self.resume_path(id)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(storage_error("移除恢复断点失败", error)),
+        }
+    }
+
+    fn resume_path(&self, id: &TaskId) -> PathBuf {
+        self.root
+            .join("resume")
+            .join(format!("{}.json", id.as_str()))
     }
 
     /// 原子保存单个任务快照，拒绝较旧 revision 覆盖较新记录。
@@ -268,6 +333,7 @@ impl TaskStore {
         let _guard = self.lock.lock().map_err(|_| poisoned())?;
         let paths = [
             self.diagnostics_path(id),
+            self.resume_path(id),
             self.artifacts.manifest_path(id)?,
             self.task_path(id),
         ];
@@ -312,6 +378,64 @@ impl TaskStore {
     pub fn download_directory(&self) -> Result<Option<PathBuf>, TaskError> {
         let _guard = self.lock.lock().map_err(|_| poisoned())?;
         Ok(self.read_settings_locked()?.last_directory)
+    }
+
+    pub fn queue_settings(&self) -> Result<QueueSettings, TaskError> {
+        let _guard = self.lock.lock().map_err(|_| poisoned())?;
+        self.read_settings_locked()?.queue.validate()
+    }
+
+    pub fn set_queue_settings(&self, queue: QueueSettings) -> Result<QueueSettings, TaskError> {
+        let queue = queue.validate()?;
+        let _guard = self.lock.lock().map_err(|_| poisoned())?;
+        let mut settings = self.read_settings_locked()?;
+        settings.queue = queue.clone();
+        atomic_json(&self.settings_path(), &settings)?;
+        Ok(queue)
+    }
+
+    /// Scan every history page, retaining only the oldest bounded set of resumable tasks.
+    pub fn resume_candidates(&self, limit: usize) -> Result<(Vec<TaskSnapshot>, usize), TaskError> {
+        let _guard = self.lock.lock().map_err(|_| poisoned())?;
+        let mut candidates: Vec<TaskSnapshot> = Vec::new();
+        let mut skipped = 0;
+        for entry in
+            fs::read_dir(self.tasks_dir()).map_err(|e| storage_error("扫描任务目录失败", e))?
+        {
+            let path = entry
+                .map_err(|e| storage_error("读取任务目录项失败", e))?
+                .path();
+            if path.extension().and_then(|v| v.to_str()) != Some("json") {
+                continue;
+            }
+            let bytes = fs::read(path).map_err(|e| storage_error("读取任务记录失败", e))?;
+            let task: TaskSnapshot = serde_json::from_slice(&bytes)
+                .map_err(|e| storage_text("任务 JSON 损坏", e.to_string()))?;
+            if !matches!(task.spec.protocol, crate::core::ProtocolSpec::Http { .. })
+                || !matches!(task.status, TaskStatus::Paused | TaskStatus::Failed)
+            {
+                continue;
+            }
+            if !task
+                .resume
+                .as_ref()
+                .map_or(task.progress.completed_bytes == 0, |info| info.can_resume)
+            {
+                skipped += 1;
+                continue;
+            }
+            candidates.push(task);
+            candidates.sort_unstable_by(|a, b| {
+                a.created_at_ms
+                    .cmp(&b.created_at_ms)
+                    .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+            });
+            if candidates.len() > limit {
+                candidates.pop();
+                skipped += 1;
+            }
+        }
+        Ok((candidates, skipped))
     }
 
     /// 读取全局代理；旧版本设置或首次使用默认继承系统代理。
@@ -386,10 +510,32 @@ impl TaskStore {
                     seeding: SeedingStatus::Inactive,
                 },
             };
+            let checkpoint = self.load_resume_locked(&task.id);
+            task.resume = checkpoint
+                .as_ref()
+                .ok()
+                .and_then(|cp| cp.as_ref())
+                .map(|cp| cp.info(&task.spec));
+            if let Some(info) = &task.resume {
+                task.progress.completed_bytes = info.durable_bytes;
+            }
             task.last_error = Some(TaskError {
                 code: TaskErrorCode::Internal,
                 stage: TaskErrorStage::Restoring,
-                message: "上次运行中断，当前版本重新下载会从头开始".to_string(),
+                message: match (&task.resume, &checkpoint) {
+                    (Some(info), _) if info.can_resume => {
+                        "上次运行中断，可以继续下载；继续前将核对文件和远端版本".to_string()
+                    }
+                    (Some(info), _) => info
+                        .reason
+                        .clone()
+                        .unwrap_or_else(|| "无法安全续传，请重新下载".into()),
+                    (_, Err(error)) => error.message.clone(),
+                    _ if task.progress.completed_bytes == 0 => {
+                        "上次运行中断，可以继续开始下载".to_string()
+                    }
+                    _ => "旧任务没有可靠断点，请重新下载".to_string(),
+                },
                 detail: None,
                 retryable: false,
             });
@@ -469,6 +615,7 @@ pub(crate) fn mark_diagnostics_interrupted(report: &mut TaskDiagnostics) {
         stage: DiagnosticStage::Interrupted,
         attempt: report.attempt,
         message: "过程记录在上次保存处结束，之后的耗时和速度未知".into(),
+        request: None,
     });
     report.findings.push(DiagnosticFinding {
         certainty: FindingCertainty::Unknown,

@@ -11,8 +11,10 @@ use crate::{
     diagnostics::TaskDiagnostics,
     input::{parse_download_input as parse_input, ParsedDownloadInput},
     network_settings::GlobalProxySettings,
+    queue_settings::QueueSettings,
     storage::TaskPage,
     task_manager::TaskManager,
+    task_manager::{BatchResult, DownloadQueue},
 };
 
 type DownloadState<'a> = State<'a, Arc<TaskManager>>;
@@ -101,6 +103,57 @@ pub async fn choose_download_directory(app: AppHandle) -> Result<Option<String>,
 }
 
 #[tauri::command]
+pub async fn export_incomplete_task(
+    id: String,
+    app: AppHandle,
+    manager: DownloadState<'_>,
+) -> Result<Option<crate::partial_export::PartialExport>, TaskError> {
+    let manager = Arc::clone(manager.inner());
+    let reader = manager.clone();
+    let task_id = id.clone();
+    let task = tauri::async_runtime::spawn_blocking(move || reader.snapshot(&task_id))
+        .await
+        .map_err(|_| api_error("读取导出任务未完成"))??;
+    if !matches!(task.spec.protocol, ProtocolSpec::Http { .. })
+        || !matches!(
+            task.status,
+            TaskStatus::Queued
+                | TaskStatus::Preparing
+                | TaskStatus::Downloading
+                | TaskStatus::Verifying
+                | TaskStatus::Pausing
+                | TaskStatus::Paused
+                | TaskStatus::Failed
+        )
+    {
+        return Err(api_error("当前任务不支持导出未完成文件"));
+    }
+    let destination = tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_title("导出未完成的文件")
+            .set_file_name(crate::partial_export::suggested_name(&task))
+            .set_directory(&task.spec.target.directory)
+            .blocking_save_file()
+            .map(|path| {
+                path.into_path()
+                    .map_err(|_| api_error("请选择本地导出文件"))
+            })
+            .transpose()
+    })
+    .await
+    .map_err(|_| api_error("导出位置选择未完成"))??;
+    let Some(destination) = destination else {
+        return Ok(None);
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        manager.export_incomplete(&id, &destination).map(Some)
+    })
+    .await
+    .map_err(|_| api_error("导出文件的后台操作未完成"))?
+}
+
+#[tauri::command]
 pub async fn create_http_task(
     request: CreateTaskRequest,
     manager: DownloadState<'_>,
@@ -142,6 +195,79 @@ pub async fn cancel_task(
 #[tauri::command]
 pub async fn retry_task(id: String, manager: DownloadState<'_>) -> Result<TaskSnapshot, TaskError> {
     manager.inner().retry(&id)
+}
+
+#[tauri::command]
+pub async fn pause_task(id: String, manager: DownloadState<'_>) -> Result<TaskSnapshot, TaskError> {
+    let manager = Arc::clone(manager.inner());
+    tauri::async_runtime::spawn_blocking(move || manager.pause(&id))
+        .await
+        .map_err(|_| api_error("暂停任务的后台操作未能完成"))?
+}
+
+#[tauri::command]
+pub async fn resume_task(
+    id: String,
+    manager: DownloadState<'_>,
+) -> Result<TaskSnapshot, TaskError> {
+    let manager = Arc::clone(manager.inner());
+    tauri::async_runtime::spawn_blocking(move || manager.resume(&id))
+        .await
+        .map_err(|_| api_error("继续任务的后台操作未能完成"))?
+}
+
+#[tauri::command]
+pub async fn get_queue_settings(manager: DownloadState<'_>) -> Result<QueueSettings, TaskError> {
+    let manager = Arc::clone(manager.inner());
+    tauri::async_runtime::spawn_blocking(move || manager.store().queue_settings())
+        .await
+        .map_err(|_| api_error("读取队列设置未完成"))?
+}
+
+#[tauri::command]
+pub async fn set_queue_settings(
+    settings: QueueSettings,
+    manager: DownloadState<'_>,
+) -> Result<QueueSettings, TaskError> {
+    let manager = Arc::clone(manager.inner());
+    tauri::async_runtime::spawn_blocking(move || manager.set_queue_settings(settings))
+        .await
+        .map_err(|_| api_error("保存队列设置未完成"))?
+}
+
+#[tauri::command]
+pub async fn get_download_queue(manager: DownloadState<'_>) -> Result<DownloadQueue, TaskError> {
+    let manager = Arc::clone(manager.inner());
+    tauri::async_runtime::spawn_blocking(move || manager.queue())
+        .await
+        .map_err(|_| api_error("读取下载队列未完成"))?
+}
+
+#[tauri::command]
+pub async fn prioritize_task(
+    id: String,
+    manager: DownloadState<'_>,
+) -> Result<TaskSnapshot, TaskError> {
+    let manager = Arc::clone(manager.inner());
+    tauri::async_runtime::spawn_blocking(move || manager.prioritize(&id))
+        .await
+        .map_err(|_| api_error("调整排队顺序未完成"))?
+}
+
+#[tauri::command]
+pub async fn pause_all_tasks(manager: DownloadState<'_>) -> Result<BatchResult, TaskError> {
+    let manager = Arc::clone(manager.inner());
+    tauri::async_runtime::spawn_blocking(move || manager.pause_all())
+        .await
+        .map_err(|_| api_error("全部暂停操作未完成"))?
+}
+
+#[tauri::command]
+pub async fn resume_all_tasks(manager: DownloadState<'_>) -> Result<BatchResult, TaskError> {
+    let manager = Arc::clone(manager.inner());
+    tauri::async_runtime::spawn_blocking(move || manager.resume_all())
+        .await
+        .map_err(|_| api_error("全部继续操作未完成"))?
 }
 
 #[tauri::command]

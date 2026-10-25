@@ -132,6 +132,9 @@ pub fn validate_create_request(request: &mut CreateTaskRequest) -> Result<(), Ta
     if matches!(request.spec.options.proxy, ProxyChoice::Profile(_)) {
         return Err(invalid("当前版本不支持代理配置 Profile"));
     }
+    if let ProxyChoice::Custom(address) = &mut request.spec.options.proxy {
+        *address = crate::network_settings::normalize_proxy_address(address)?;
+    }
 
     let ProtocolSpec::Http { url, options } = &mut request.spec.protocol else {
         return Err(invalid("当前版本只接受 HTTP 协议"));
@@ -157,14 +160,42 @@ fn validate_headers(headers: &[HttpHeader]) -> Result<(), TaskError> {
         return Err(invalid("请求头数量不能超过 64"));
     }
     let mut total = 0usize;
+    let mut has_referer = false;
     for header in headers {
         let name = reqwest::header::HeaderName::from_str(&header.name)
             .map_err(|e| invalid(format!("请求头名称无效：{e}")))?;
         let _ = reqwest::header::HeaderValue::from_str(&header.value)
             .map_err(|e| invalid(format!("请求头值无效：{e}")))?;
+        if name == reqwest::header::REFERER {
+            if has_referer {
+                return Err(invalid("来源网页（Referer）只能填写一项，请移除重复请求头"));
+            }
+            has_referer = true;
+            let referer = Url::parse(&header.value)
+                .map_err(|_| invalid("来源网页（Referer）必须是有效的 HTTP 或 HTTPS 网页地址"))?;
+            if !matches!(referer.scheme(), "http" | "https")
+                || referer.host_str().is_none()
+                || !referer.username().is_empty()
+                || referer.password().is_some()
+                || referer.fragment().is_some()
+            {
+                return Err(invalid(
+                    "来源网页（Referer）必须是 HTTP 或 HTTPS 地址，且不含账号密码或片段",
+                ));
+            }
+        }
         if matches!(
             name.as_str(),
-            "range" | "host" | "content-length" | "transfer-encoding" | "accept-encoding"
+            "range"
+                | "if-range"
+                | "if-match"
+                | "if-none-match"
+                | "if-modified-since"
+                | "if-unmodified-since"
+                | "host"
+                | "content-length"
+                | "transfer-encoding"
+                | "accept-encoding"
         ) {
             return Err(invalid(format!("不允许覆盖请求头：{}", name.as_str())));
         }
@@ -283,6 +314,55 @@ mod tests {
         assert_eq!(parsed.protocol, "http");
         assert_eq!(parsed.url, "https://example.com/a%20file.iso");
         assert_eq!(parsed.suggested_name, "a file.iso");
+    }
+
+    #[test]
+    fn normalizes_and_persists_task_manual_proxy() {
+        let mut req = request("https://example.com/file");
+        req.spec.options.proxy = ProxyChoice::Custom("127.0.0.1:7890".into());
+        validate_create_request(&mut req).unwrap();
+        assert_eq!(
+            req.spec.options.proxy,
+            ProxyChoice::Custom("http://127.0.0.1:7890/".into())
+        );
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::storage::TaskStore::new(root.path().to_path_buf()).unwrap();
+        let task = crate::core::TaskSnapshot::new(crate::core::TaskId::new("proxy-task"), req.spec);
+        store.save_task(&task).unwrap();
+        let reopened = crate::storage::TaskStore::new(root.path().to_path_buf()).unwrap();
+        assert_eq!(
+            reopened.load_task(&task.id).unwrap().spec.options.proxy,
+            task.spec.options.proxy
+        );
+        assert_eq!(
+            serde_json::to_value(&task.spec.options.proxy).unwrap(),
+            serde_json::json!({
+                "type": "custom", "value": "http://127.0.0.1:7890/"
+            })
+        );
+    }
+
+    #[test]
+    fn validates_source_page_and_rejects_duplicate_referer() {
+        let valid = HttpHeader {
+            name: "rEfErEr".into(),
+            value: "https://source.example/watch?id=7".into(),
+        };
+        assert!(validate_headers(&[valid.clone()]).is_ok());
+        assert!(validate_headers(&[valid.clone(), valid.clone()]).is_err());
+        for value in [
+            "not-a-url",
+            "file:///private/file",
+            "https://user:password@source.example/",
+            "https://source.example/watch#private-fragment",
+            "https://source.example/\r\nInjected: value",
+        ] {
+            assert!(validate_headers(&[HttpHeader {
+                value: value.into(),
+                ..valid.clone()
+            }])
+            .is_err());
+        }
     }
 
     #[test]
