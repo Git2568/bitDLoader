@@ -137,6 +137,8 @@ pub struct TaskDiagnostics {
     pub retry_count: u32,
     pub max_retries: u32,
     pub active_connections: u16,
+    #[serde(default)]
+    pub peak_active_connections: u16,
     pub http_status: Option<u16>,
     pub last_data_at_ms: Option<u64>,
     pub limit_bytes_per_sec: Option<u64>,
@@ -242,6 +244,7 @@ impl DiagnosticRecorder {
                     retry_count: 0,
                     max_retries,
                     active_connections: 0,
+                    peak_active_connections: 0,
                     http_status: None,
                     last_data_at_ms: None,
                     limit_bytes_per_sec: limit,
@@ -286,6 +289,47 @@ impl DiagnosticRecorder {
         let mut state = self.lock();
         state.value.proxy_mode = mode.to_owned();
         touch(&mut state.value);
+    }
+
+    /// The coordinator reports actual concurrent requests, not configured slots.
+    pub(crate) fn set_active_connections(&self, connections: u16) {
+        let mut state = self.lock();
+        state.value.active_connections = connections;
+        state.value.peak_active_connections = state.value.peak_active_connections.max(connections);
+        touch(&mut state.value);
+    }
+
+    /// Parallel requests share one recorder and transfer clock. Per-segment
+    /// events must not reset another response's body counters or current stage.
+    pub(crate) fn segment_event(
+        &self,
+        index: usize,
+        phase: RequestPhase,
+        outcome: RequestOutcome,
+        http_status: Option<u16>,
+        message: &str,
+    ) {
+        let mut state = self.lock();
+        let status = if matches!(phase, RequestPhase::ServerResponse | RequestPhase::ResponseBody | RequestPhase::ResponseValidation) {
+            http_status
+        } else {
+            None
+        };
+        if phase == RequestPhase::ServerResponse {
+            if let Some(status) = status {
+                state.value.http_status = Some(status);
+                if !state.statuses.contains(&status) && state.statuses.len() < 16 {
+                    state.statuses.push(status);
+                }
+            }
+        }
+        request_event(
+            &mut state.value,
+            phase,
+            outcome,
+            status,
+            format!("分段 {}：{}", index.saturating_add(1), redact_error_urls(message)),
+        );
     }
 
     pub fn snapshot(&self) -> TaskDiagnostics {
@@ -403,6 +447,7 @@ impl DiagnosticRecorder {
         let mut state = self.lock();
         state.value.http_status = Some(status);
         state.value.active_connections = 1;
+        state.value.peak_active_connections = state.value.peak_active_connections.max(1);
         if !state.statuses.contains(&status) && state.statuses.len() < 16 {
             state.statuses.push(status);
         }
@@ -447,6 +492,7 @@ impl DiagnosticRecorder {
             state.speed_at = Instant::now();
             state.speed_bytes = state.value.metrics.transferred_bytes;
             state.value.active_connections = 1;
+            state.value.peak_active_connections = state.value.peak_active_connections.max(1);
         }
         if !matches!(stage, DiagnosticStage::Downloading) {
             state.value.metrics.current_bytes_per_sec = 0;
@@ -932,18 +978,20 @@ fn findings(value: &TaskDiagnostics, statuses: &[u16]) -> Vec<DiagnosticFinding>
         .network_wait_ms
         .saturating_add(value.metrics.write_ms)
         .saturating_add(value.metrics.rate_limit_ms);
-    if measured >= 1_000 {
+    // Parallel worker timings overlap. Their cumulative ratios cannot identify
+    // a wall-clock bottleneck, even when one category dominates the sum.
+    if value.peak_active_connections <= 1 && measured >= 1_000 {
         if value.metrics.network_wait_ms.saturating_mul(100) / measured >= 70 {
             add(
                 FindingCertainty::Suspected,
                 "network_wait_dominant",
-                "传输主要在等待响应数据",
+                "网络读取耗时占比较高",
                 format!(
                     "网络读取等待 {} 毫秒，占已测传输操作约 {}%",
                     value.metrics.network_wait_ms,
                     value.metrics.network_wait_ms.saturating_mul(100) / measured
                 ),
-                "可能涉及服务器供给、链路或代理；这些计时不能单独证明服务器限速。",
+                "包含正常传输等待；请结合实际吞吐判断速度，不能单凭占比认定时间被浪费或服务器限速。",
             );
         }
         if value.metrics.write_ms.saturating_mul(100) / measured >= 50 {
@@ -1194,5 +1242,44 @@ mod tests {
         }))
         .unwrap();
         assert!(event.request.is_none());
+    }
+
+    #[test]
+    fn parallel_events_keep_shared_progress_and_peak_connections() {
+        let recorder = recorder();
+        recorder.begin_attempt(1);
+        recorder.stage(DiagnosticStage::Downloading, "正在并行下载");
+        recorder.set_active_connections(4);
+        recorder.received(128);
+        recorder.written(128);
+        recorder.segment_event(1, RequestPhase::ServerResponse, RequestOutcome::Received,
+            Some(206), "区间响应已收到");
+        recorder.set_active_connections(2);
+        let report = recorder.snapshot();
+        assert_eq!(report.stage, DiagnosticStage::Downloading);
+        assert_eq!(report.metrics.completed_bytes, 128);
+        assert_eq!(report.metrics.received_bytes, 128);
+        assert_eq!(report.active_connections, 2);
+        assert_eq!(report.peak_active_connections, 4);
+        assert_eq!(report.http_status, Some(206));
+        // Older persisted reports did not contain a peak connection count.
+        let mut old = serde_json::to_value(&report).unwrap();
+        old.as_object_mut().unwrap().remove("peakActiveConnections");
+        let old: TaskDiagnostics = serde_json::from_value(old).unwrap();
+        assert_eq!(old.peak_active_connections, 0);
+    }
+
+    #[test]
+    fn overlapping_worker_waits_do_not_claim_a_wall_clock_bottleneck() {
+        let recorder = recorder();
+        {
+            let mut state = recorder.lock();
+            state.value.metrics.network_wait_ms = 9_900;
+            state.value.metrics.write_ms = 100;
+        }
+        assert!(recorder.snapshot().findings.iter().any(|finding| finding.code == "network_wait_dominant"));
+        recorder.set_active_connections(4);
+        assert!(!recorder.snapshot().findings.iter().any(|finding|
+            matches!(finding.code.as_str(), "network_wait_dominant" | "write_wait_dominant")));
     }
 }

@@ -30,9 +30,44 @@ pub(crate) struct Checkpoint {
     pub prefix_sha256: String,
     pub data_complete: bool,
     pub output_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segments: Option<SegmentState>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SegmentState {
+    pub ranges: Vec<SegmentRange>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SegmentRange {
+    pub start: u64,
+    pub end_exclusive: u64,
+    pub durable_end: u64,
+    pub sha256: String,
 }
 
 impl Checkpoint {
+    /// Sum of durable ranges is progress, never a promise of a contiguous file.
+    pub fn exportable_bytes(&self) -> u64 {
+        let Some(state) = &self.segments else {
+            return self.durable_bytes;
+        };
+        let mut prefix = 0;
+        for range in &state.ranges {
+            if range.start != prefix {
+                break;
+            }
+            prefix = range.durable_end;
+            if prefix != range.end_exclusive {
+                break;
+            }
+        }
+        prefix
+    }
+
     pub fn info(&self, spec: &TaskSpec) -> ResumeInfo {
         let reason = if self.request_fingerprint != fingerprint(spec) {
             Some("链接、请求头或保存目录已变化，请重新下载".into())
@@ -43,6 +78,7 @@ impl Checkpoint {
         };
         ResumeInfo {
             durable_bytes: self.durable_bytes,
+            exportable_bytes: Some(self.exportable_bytes()),
             can_resume: reason.is_none(),
             reason,
         }
@@ -59,11 +95,11 @@ pub(crate) fn fingerprint(spec: &TaskSpec) -> String {
     hash(source.unwrap_or_default())
 }
 
-fn hash(bytes: impl AsRef<[u8]>) -> String {
+pub(super) fn hash(bytes: impl AsRef<[u8]>) -> String {
     format!("{:x}", Sha256::digest(bytes.as_ref()))
 }
 
-fn resume_error(message: &str) -> DownloadFailure {
+pub(super) fn resume_error(message: &str) -> DownloadFailure {
     failure(
         TaskErrorCode::Integrity,
         TaskErrorStage::Restoring,
@@ -73,7 +109,7 @@ fn resume_error(message: &str) -> DownloadFailure {
     )
 }
 
-fn strong_etag(response: &Response) -> Option<String> {
+pub(super) fn strong_etag(response: &Response) -> Option<String> {
     response
         .headers()
         .get(ETAG)
@@ -168,18 +204,24 @@ pub(crate) async fn download(
             return Err(DownloadFailure::Cancelled);
         }
         recorder.begin_attempt(attempt + 1);
-        let result = attempt_download(
-            spec,
-            id,
-            &client,
-            &url,
-            &headers,
-            cancel,
-            updates,
-            &recorder,
-            store.clone(),
-        )
-        .await;
+        let previous = store.load_resume(id).map_err(DownloadFailure::Error)?;
+        let result = if previous.as_ref().is_some_and(|cp| cp.segments.is_some() && !cp.data_complete) {
+            super::segmented::attempt(spec, id, &client, &url, &headers, cancel,
+                updates, &recorder, store.clone(), previous, None, attempt).await
+        } else if previous.is_none() && options.max_connections.map(|value| value.get()) != Some(1) {
+            match super::segmented::probe(&client, &url, &headers, cancel, &recorder, spec).await {
+                Ok(super::segmented::ProbeResult::Supported(probe)) =>
+                    super::segmented::attempt(spec, id, &client, &url, &headers, cancel,
+                        updates, &recorder, store.clone(), None, Some(probe), attempt).await,
+                Ok(super::segmented::ProbeResult::Single(response)) =>
+                    attempt_download(spec, id, &client, &url, &headers, cancel, updates,
+                        &recorder, store.clone(), response).await,
+                Err(error) => Err(error),
+            }
+        } else {
+            attempt_download(spec, id, &client, &url, &headers, cancel, updates,
+                &recorder, store.clone(), None).await
+        };
         match result {
             Err(DownloadFailure::Error(error)) if error.retryable && attempt < retries => {
                 recorder.attempt_failed(&error);
@@ -201,7 +243,7 @@ pub(crate) async fn download(
     unreachable!("retry loop always returns on its last iteration")
 }
 
-fn open_checked(
+pub(super) fn open_checked(
     path: &Path,
     identity: &FileIdentity,
     write: bool,
@@ -238,7 +280,7 @@ fn open_checked(
     Ok(file)
 }
 
-fn validate_checkpoint(checkpoint: &Checkpoint, spec: &TaskSpec) -> Result<(), DownloadFailure> {
+pub(super) fn validate_checkpoint(checkpoint: &Checkpoint, spec: &TaskSpec) -> Result<(), DownloadFailure> {
     if checkpoint.version != 1
         || checkpoint.request_fingerprint != fingerprint(spec)
         || sanitize_filename(&checkpoint.file_name) != checkpoint.file_name
@@ -249,6 +291,29 @@ fn validate_checkpoint(checkpoint: &Checkpoint, spec: &TaskSpec) -> Result<(), D
         || checkpoint.etag.as_deref().is_some_and(|v| !valid_etag(v))
     {
         return Err(resume_error("断点与当前任务不匹配，请重新下载"));
+    }
+    if let Some(state) = &checkpoint.segments {
+        let total = checkpoint.total_bytes.ok_or_else(|| resume_error("分段断点缺少文件长度"))?;
+        let mut next = 0_u64;
+        let mut durable = 0_u64;
+        if state.ranges.is_empty() || state.ranges.len() > 4 || checkpoint.etag.is_none() {
+            return Err(resume_error("分段断点结构无效，请重新下载"));
+        }
+        for range in &state.ranges {
+            if range.start != next || range.end_exclusive <= range.start
+                || !(range.start..=range.end_exclusive).contains(&range.durable_end)
+                || range.sha256.len() != 64 || !range.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                return Err(resume_error("分段断点区间或摘要无效，请重新下载"));
+            }
+            durable = durable.checked_add(range.durable_end - range.start)
+                .ok_or_else(|| resume_error("分段断点长度溢出"))?;
+            next = range.end_exclusive;
+        }
+        if next != total || durable != checkpoint.durable_bytes
+            || (checkpoint.data_complete && durable != total) {
+            return Err(resume_error("分段断点长度不一致，请重新下载"));
+        }
     }
     let directory = std::fs::canonicalize(&spec.target.directory)
         .map_err(|e| storage_failure(e, TaskErrorStage::Restoring))?;
@@ -280,11 +345,15 @@ pub(crate) fn open_export_source(
             .artifacts()
             .verify_temporary(&checkpoint.task_id, &checkpoint.part_path, &file)
             .map_err(DownloadFailure::Error)?;
+        let required_length = checkpoint.segments.as_ref().map_or(checkpoint.durable_bytes, |state| {
+            state.ranges.iter().filter(|range| range.durable_end > range.start)
+                .map(|range| range.durable_end).max().unwrap_or(0)
+        });
         if file
             .metadata()
             .map_err(|e| storage_failure(e, TaskErrorStage::Restoring))?
             .len()
-            < checkpoint.durable_bytes
+            < required_length
         {
             return Err(resume_error("临时文件短于可靠断点，无法导出"));
         }
@@ -361,7 +430,7 @@ async fn hash_prefix(
     Ok(hasher)
 }
 
-fn check_encoding(response: &Response) -> Result<(), DownloadFailure> {
+pub(super) fn check_encoding(response: &Response) -> Result<(), DownloadFailure> {
     if response
         .headers()
         .get(CONTENT_ENCODING)
@@ -448,6 +517,7 @@ async fn attempt_download(
     updates: &Sender<DownloadUpdate>,
     recorder: &Arc<DiagnosticRecorder>,
     store: Arc<TaskStore>,
+    mut initial_response: Option<Response>,
 ) -> Result<DownloadOutcome, DownloadFailure> {
     let mut previous = store.load_resume(id).map_err(DownloadFailure::Error)?;
     if let (Some(checkpoint), Some(name)) = (&mut previous, &spec.target.name) {
@@ -569,10 +639,14 @@ async fn attempt_download(
         }
         recorder.waiting_for_response();
         let request_timer = recorder.measure(TimingKind::Request);
-        let mut response = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(DownloadFailure::Cancelled),
-            result = request.send() => result.map_err(|e| request_failure(e, TaskErrorStage::Connecting))?,
+        let mut response = if let Some(response) = initial_response.take() {
+            response
+        } else {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(DownloadFailure::Cancelled),
+                result = request.send() => result.map_err(|e| request_failure(e, TaskErrorStage::Connecting))?,
+            }
         };
         drop(request_timer);
         let status = response.status();
@@ -636,6 +710,7 @@ async fn attempt_download(
                 prefix_sha256: hash([]),
                 data_complete: false,
                 output_path: None,
+                segments: None,
             };
             restored = Some((
                 File::from_std(file),
@@ -731,8 +806,20 @@ async fn attempt_download(
             break;
         }
     }
-    let (mut writer, session) = restored.unwrap();
-    let cp = session.checkpoint;
+    let (writer, session) = restored.unwrap();
+    finish_download(writer, session.checkpoint, spec, id, cancel, updates, recorder, store).await
+}
+
+pub(super) async fn finish_download(
+    mut writer: File,
+    cp: Checkpoint,
+    spec: &TaskSpec,
+    id: &TaskId,
+    cancel: &CancellationToken,
+    updates: &Sender<DownloadUpdate>,
+    recorder: &Arc<DiagnosticRecorder>,
+    store: Arc<TaskStore>,
+) -> Result<DownloadOutcome, DownloadFailure> {
     writer
         .flush()
         .await

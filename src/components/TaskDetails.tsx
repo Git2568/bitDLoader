@@ -4,6 +4,10 @@ import { formatBytes, isActive } from "../types/task";
 import type { DiagnosticEvent, DiagnosticStage, RequestEvent, SpeedSample, TaskDiagnostics, TaskError, TaskSnapshot, TaskStatus } from "../types/task";
 import "./TaskDetails.css";
 
+export type TaskInfoTab = "overview" | "throughput" | "diagnostics" | "timeline";
+
+const diagnosticTabs = ["throughput", "diagnostics", "timeline"] as const;
+
 const stageLabels: Record<DiagnosticStage, string> = {
   queued: "排队", requesting: "请求与等待响应", downloading: "传输", retry_wait: "等待重试",
   saving: "保存文件", verifying: "完整性校验", completed: "已完成", failed: "失败",
@@ -211,7 +215,7 @@ function SpeedChart({ samples }: { samples: SpeedSample[] }) {
       </svg>
     </div>
     <div className="diagnostic-chart-times"><span>{time(start)}</span><span>时间 → {time(end)}</span></div>
-    <p className="diagnostic-note"><span className="diagnostic-chart-key" />实测应用吞吐，包含网络等待、文件写入和限速等待；不同请求尝试之间断开。</p>
+    <p className="diagnostic-note"><span className="diagnostic-chart-key" />实测应用吞吐，包含网络、文件写入、限速及检查点等待；不同请求尝试之间断开。</p>
   </figure>;
 }
 
@@ -224,7 +228,24 @@ function ErrorDetails({ error }: { error: TaskError | null }) {
   </section>;
 }
 
-function DiagnosticPanel({ task }: { task: TaskSnapshot }) {
+function RecordStatus({ report, loading, error, refresh }: {
+  report: TaskDiagnostics | null;
+  loading: boolean;
+  error: string;
+  refresh: () => void;
+}) {
+  return <div className="diagnostic-record-state">
+    <div className="diagnostic-toolbar"><span>{loading ? "正在读取本轮过程记录…" : report ? `本轮开始于 ${fullTime(report.startedAtMs)}` : error ? "过程记录读取失败" : "此任务暂无过程记录"}</span><button type="button" onClick={refresh}>刷新记录</button></div>
+    {error && <p className="diagnostic-load-error" role="alert">无法读取最新过程记录：{error} <button type="button" onClick={refresh}>重试</button></p>}
+    {!report && !loading && !error && <p className="diagnostic-note">旧任务可能没有过程记录。重新下载后会记录本轮过程。</p>}
+  </div>;
+}
+
+function StorageNote() {
+  return <p className="diagnostic-note diagnostic-storage-note">本轮过程记录保存在本机；最多保留最近 300 个速度采样与 100 条事件。手动重试会开始新一轮记录。</p>;
+}
+
+function DiagnosticPanel({ task, tab, idPrefix }: { task: TaskSnapshot; tab: TaskInfoTab; idPrefix: string }) {
   const { report, loading, error, refresh } = useDiagnostics(task);
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
@@ -239,81 +260,100 @@ function DiagnosticPanel({ task }: { task: TaskSnapshot }) {
   const lastError = report?.lastError ?? task.lastError;
   const tunnel = report ? latestRequestEvent(report, "proxy_connect") : null;
   const tls = report ? latestRequestEvent(report, "tls_handshake") : null;
+  const peakActiveConnections = report ? report.peakActiveConnections ?? report.activeConnections : 0;
   const timings = metrics ? [
     ["排队", metrics.queueMs], ["请求 / 等响应", metrics.requestMs], ["网络读取等待", metrics.networkWaitMs],
     ["文件写入", metrics.writeMs], ["限速等待", metrics.rateLimitMs], ["文件保存", metrics.saveMs],
     ["完整性校验", metrics.verifyMs], ["传输期总耗时", metrics.transferMs],
   ] as const : [];
 
-  return <div className="diagnostic-panel">
-    <div className="diagnostic-toolbar"><span>{loading ? "正在读取本轮过程记录…" : report ? `本轮开始于 ${fullTime(report.startedAtMs)}` : error ? "过程记录读取失败" : "此任务暂无过程记录"}</span><button type="button" onClick={refresh}>刷新记录</button></div>
-    {error && <p className="diagnostic-load-error" role="alert">无法读取最新过程记录：{error} <button type="button" onClick={refresh}>重试</button></p>}
-    {!report && !loading && !error && <p className="diagnostic-note">旧任务可能没有过程记录。重新下载后会记录本轮过程。</p>}
-    {report && metrics && <>
-      <dl className="diagnostic-facts">
-        <div><dt>当前阶段</dt><dd>{stageLabels[report.stage]}</dd></div>
-        <div><dt>{report.finishedAtMs === null ? "本阶段耗时" : "本轮总耗时"}</dt><dd>{duration(clock - (report.finishedAtMs === null ? report.stageStartedAtMs : report.startedAtMs))}</dd></div>
-        <div><dt>下载服务器 HTTP</dt><dd>{report.httpStatus !== null ? `HTTP ${report.httpStatus}` : report.attempt === 0 ? "尚未发起请求" : report.finishedAtMs === null ? "等待响应" : "未收到响应"}</dd></div>
-        <div><dt>代理 CONNECT</dt><dd>{connectionSummary(tunnel)}</dd></div>
-        <div><dt>TLS 握手</dt><dd>{connectionSummary(tls)}</dd></div>
-        <div><dt>请求尝试 / 自动重试</dt><dd>{report.attempt === 0 ? "尚未发起" : `第 ${report.attempt} 次`} · {report.retryCount} / {report.maxRetries} 次重试</dd></div>
-        <div><dt>活动连接</dt><dd>{report.activeConnections}</dd></div>
-        <div><dt>最后收到数据</dt><dd>{report.lastDataAtMs === null ? "尚未收到" : time(report.lastDataAtMs)}</dd></div>
-        <div><dt>{report.finishedAtMs === null ? "距最后数据" : "结束时距最后数据"}</dt><dd>{report.lastDataAtMs === null ? "尚未收到数据" : duration(Math.max(0, clock - report.lastDataAtMs))}</dd></div>
-        <div><dt>限速 / 本轮代理模式</dt><dd>{report.limitBytesPerSec === null ? "未限速" : speed(report.limitBytesPerSec)} / {proxyLabels[report.proxyMode] ?? report.proxyMode}</dd></div>
-      </dl>
+  return <>
+    <section id={`${idPrefix}-panel-throughput`} className="task-info-panel diagnostic-panel" role="tabpanel" aria-labelledby={`${idPrefix}-tab-throughput`} tabIndex={0} hidden={tab !== "throughput"}>
+      <RecordStatus report={report} loading={loading} error={error} refresh={refresh} />
+      {report && metrics && <>
+        <section className="diagnostic-section diagnostic-primary-section" aria-label="速度与传输统计">
+          <h4>速度与流量</h4>
+          <dl className="diagnostic-facts">
+            <div><dt>当前应用吞吐</dt><dd>{hasTransferData ? speed(metrics.currentBytesPerSec) : "尚无传输数据"}</dd></div>
+            <div><dt>平均应用吞吐</dt><dd>{hasTransferData ? speed(metrics.averageBytesPerSec) : "尚无传输数据"}</dd></div>
+            <div><dt>峰值应用吞吐</dt><dd>{hasTransferData ? speed(metrics.peakBytesPerSec) : "暂无采样"}</dd></div>
+            <div><dt>最后非零吞吐</dt><dd>{hasTransferData && metrics.lastBytesPerSec > 0 ? speed(metrics.lastBytesPerSec) : "尚无非零采样"}</dd></div>
+            <div><dt>当前有效进度</dt><dd>{formatBytes(metrics.completedBytes)}</dd></div>
+            <div><dt>累计接收（含重试）</dt><dd>{formatBytes(metrics.receivedBytes)}</dd></div>
+            <div><dt>累计写入（含重试）</dt><dd>{formatBytes(metrics.transferredBytes)}</dd></div>
+          </dl>
+          <p className="diagnostic-note">吞吐按 B/s、KiB/s 等单位显示。平均值包含传输期的网络、写入、限速与检查点等待，不含排队、初始请求及重试退避。</p>
+          <p className="diagnostic-note">文件进度包含复用的本地数据；速度与累计流量仅统计本轮新增传输，自动重试可能重复计入流量。累计接收指响应体字节，累计写入指成功写入的新增字节，均非网卡总流量。</p>
+          <SpeedChart samples={hasTransferData ? report.samples : []} />
+        </section>
+        <StorageNote />
+      </>}
+    </section>
 
-      <section className="diagnostic-section" aria-label="速度与传输统计">
-        <h4>速度与传输</h4>
+    <section id={`${idPrefix}-panel-diagnostics`} className="task-info-panel diagnostic-panel" role="tabpanel" aria-labelledby={`${idPrefix}-tab-diagnostics`} tabIndex={0} hidden={tab !== "diagnostics"}>
+      <RecordStatus report={report} loading={loading} error={error} refresh={refresh} />
+      {report && metrics && <>
         <dl className="diagnostic-facts">
-          <div><dt>当前速度</dt><dd>{hasTransferData ? speed(metrics.currentBytesPerSec) : "尚无传输数据"}</dd></div>
-          <div><dt>传输期平均</dt><dd>{hasTransferData ? speed(metrics.averageBytesPerSec) : "尚无传输数据"}</dd></div>
-          <div><dt>峰值速度</dt><dd>{hasTransferData ? speed(metrics.peakBytesPerSec) : "暂无采样"}</dd></div>
-          <div><dt>最后非零速度</dt><dd>{hasTransferData && metrics.lastBytesPerSec > 0 ? speed(metrics.lastBytesPerSec) : "尚无非零采样"}</dd></div>
-          <div><dt>本次尝试已写入</dt><dd>{formatBytes(metrics.completedBytes)}</dd></div>
-          <div><dt>累计接收（含重试）</dt><dd>{formatBytes(metrics.receivedBytes)}</dd></div>
-          <div><dt>累计传输（含重试）</dt><dd>{formatBytes(metrics.transferredBytes)}</dd></div>
+          <div><dt>当前阶段</dt><dd>{stageLabels[report.stage]}</dd></div>
+          <div><dt>{report.finishedAtMs === null ? "本阶段耗时" : "本轮总耗时"}</dt><dd>{duration(clock - (report.finishedAtMs === null ? report.stageStartedAtMs : report.startedAtMs))}</dd></div>
+          <div><dt>下载服务器 HTTP</dt><dd>{report.httpStatus !== null ? `HTTP ${report.httpStatus}` : report.attempt === 0 ? "尚未发起请求" : report.finishedAtMs === null ? "等待响应" : "未收到响应"}</dd></div>
+          <div><dt>代理 CONNECT</dt><dd>{connectionSummary(tunnel)}</dd></div>
+          <div><dt>TLS 握手</dt><dd>{connectionSummary(tls)}</dd></div>
+          <div><dt>请求尝试 / 自动重试</dt><dd>{report.attempt === 0 ? "尚未发起" : `第 ${report.attempt} 次`} · {report.retryCount} / {report.maxRetries} 次重试</dd></div>
+          <div><dt>活动连接</dt><dd>{report.activeConnections}</dd></div>
+          <div><dt>本轮峰值连接</dt><dd>{peakActiveConnections > 0 ? peakActiveConnections : report.attempt > 0 ? "未记录" : "尚未建立"}</dd></div>
+          <div><dt>最后收到数据</dt><dd>{report.lastDataAtMs === null ? "尚未收到" : time(report.lastDataAtMs)}</dd></div>
+          <div><dt>{report.finishedAtMs === null ? "距最后数据" : "结束时距最后数据"}</dt><dd>{report.lastDataAtMs === null ? "尚未收到数据" : duration(Math.max(0, clock - report.lastDataAtMs))}</dd></div>
+          <div><dt>限速 / 本轮代理模式</dt><dd>{report.limitBytesPerSec === null ? "未限速" : speed(report.limitBytesPerSec)} / {proxyLabels[report.proxyMode] ?? report.proxyMode}</dd></div>
         </dl>
-        <p className="diagnostic-note">平均速度为传输期的应用吞吐，包含网络、写入与限速等待。自动重试的流量会计入累计值；已写入字节仅表示当前请求尝试。</p>
-        <SpeedChart samples={hasTransferData ? report.samples : []} />
-      </section>
 
-      <section className="diagnostic-section" aria-label="过程耗时">
-        <h4>过程耗时</h4>
-        <dl className="diagnostic-facts diagnostic-timings">{timings.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{duration(value)}</dd></div>)}</dl>
-        <p className="diagnostic-note">耗时累计包含自动重试。请求耗时包含建立连接、发送请求和等待响应头；DNS、TCP、TLS 与首字节耗时未独立测量，当前为未知。各项用于观察过程，不应简单相加。</p>
-      </section>
+        <section className="diagnostic-section" aria-label="过程耗时">
+          <h4>过程耗时</h4>
+          <dl className="diagnostic-facts diagnostic-timings">{timings.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{duration(value)}</dd></div>)}</dl>
+          <p className="diagnostic-note">耗时累计包含自动重试。请求耗时包含建立连接、发送请求和等待响应头；DNS、TCP、TLS 与首字节耗时未独立测量，当前为未知。各项用于观察过程，不应简单相加。</p>
+          {peakActiveConnections > 1 && <p className="diagnostic-note">多连接耗时按各连接累计，存在重叠，不能视为总耗时占比。</p>}
+        </section>
 
-      <section className="diagnostic-section" aria-label="基础诊断">
-        <h4>基础诊断</h4>
-        {report.findings.length === 0 ? <p className="diagnostic-note">证据不足，暂不能判断速度瓶颈。</p> : <ul className="diagnostic-findings">{report.findings.map((finding, index) => <li key={`${finding.code}-${index}`}>
-          <div><span className={`diagnostic-certainty ${finding.certainty}`}>{certaintyLabels[finding.certainty]}</span><strong>{finding.title}</strong></div>
-          <p>{finding.evidence}</p>{finding.suggestion && <p className="diagnostic-suggestion">建议：{finding.suggestion}</p>}
-        </li>)}</ul>}
-      </section>
+        <section className="diagnostic-section" aria-label="基础诊断">
+          <h4>基础诊断</h4>
+          {report.findings.length === 0 ? <p className="diagnostic-note">证据不足，暂不能判断速度瓶颈。</p> : <ul className="diagnostic-findings">{report.findings.map((finding, index) => <li key={`${finding.code}-${index}`}>
+            <div><span className={`diagnostic-certainty ${finding.certainty}`}>{certaintyLabels[finding.certainty]}</span><strong>{finding.title}</strong></div>
+            <p>{finding.evidence}</p>{finding.suggestion && <p className="diagnostic-suggestion">建议：{finding.suggestion}</p>}
+          </li>)}</ul>}
+        </section>
+        <StorageNote />
+      </>}
+      <ErrorDetails error={lastError} />
+    </section>
 
-      <details className="diagnostic-timeline">
-        <summary>过程时间线（最近 {Math.min(report.events.length, 100)} 条）</summary>
-        <p className="diagnostic-note">HTTP 状态区分下载响应与代理隧道；未采集的阶段保持未知。确认通过的握手事件以收到下载响应的时刻记录。</p>
-        {report.events.length === 0 ? <p className="diagnostic-note">暂无过程事件。</p> : <ol>{report.events.slice(-100).map((event, index) => {
-          const request = requestEvent(event);
-          return <li key={`${event.atMs}-${index}`} className={`diagnostic-event-${eventTone(event)}`}>
-          <time dateTime={new Date(event.atMs).toISOString()} title={fullTime(event.atMs)}>{time(event.atMs)}</time>
-          <span className="diagnostic-event-stage">{request ? requestPhaseLabels[request.phase] : stageLabels[event.stage]}{event.attempt > 0 ? ` · 第 ${event.attempt} 次` : ""}</span>
-          <span>{request && <span className={`diagnostic-event-result ${eventTone(event)}`}>{requestBadge(request)}</span>}</span>
-          <span className="diagnostic-event-message">{event.message}</span>
-        </li>; })}</ol>}
-      </details>
-      <p className="diagnostic-note diagnostic-storage-note">本轮过程记录保存在本机；最多保留最近 300 个速度采样与 100 条事件。手动重试会开始新一轮记录。</p>
-    </>}
-    <ErrorDetails error={lastError} />
-  </div>;
+    <section id={`${idPrefix}-panel-timeline`} className="task-info-panel diagnostic-panel" role="tabpanel" aria-labelledby={`${idPrefix}-tab-timeline`} tabIndex={0} hidden={tab !== "timeline"}>
+      <RecordStatus report={report} loading={loading} error={error} refresh={refresh} />
+      {report && <>
+        <section className="diagnostic-section diagnostic-primary-section diagnostic-timeline" aria-label="过程时间线">
+          <h4>过程时间线（最近 {Math.min(report.events.length, 100)} 条）</h4>
+          <p className="diagnostic-note">HTTP 状态区分下载响应与代理隧道；未采集的阶段保持未知。确认通过的握手事件以收到下载响应的时刻记录。</p>
+          {report.events.length === 0 ? <p className="diagnostic-note">暂无过程事件。</p> : <ol>{report.events.slice(-100).map((event, index) => {
+            const request = requestEvent(event);
+            return <li key={`${event.atMs}-${index}`} className={`diagnostic-event-${eventTone(event)}`}>
+              <time dateTime={new Date(event.atMs).toISOString()} title={fullTime(event.atMs)}>{time(event.atMs)}</time>
+              <span className="diagnostic-event-stage">{request ? requestPhaseLabels[request.phase] : stageLabels[event.stage]}{event.attempt > 0 ? ` · 第 ${event.attempt} 次` : ""}</span>
+              <span>{request && <span className={`diagnostic-event-result ${eventTone(event)}`}>{requestBadge(request)}</span>}</span>
+              <span className="diagnostic-event-message">{event.message}</span>
+            </li>;
+          })}</ol>}
+        </section>
+        <StorageNote />
+      </>}
+    </section>
+  </>;
 }
 
-export default function TaskDetails({ task }: { task: TaskSnapshot }) {
-  return <section className="task-diagnostics" aria-label="下载详情与诊断">
-    <h3>下载详情与诊断</h3>
-    {task.spec.protocol.type === "http" ? <DiagnosticPanel key={task.id} task={task} />
-      : <><p className="diagnostic-note">BT 下载引擎尚未接入，暂无下载过程与诊断记录。</p><ErrorDetails error={task.lastError} /></>}
-  </section>;
+export default function TaskDetails({ task, tab, idPrefix }: { task: TaskSnapshot; tab: TaskInfoTab; idPrefix: string }) {
+  return <div className="task-diagnostics">
+    {task.spec.protocol.type === "http" ? <DiagnosticPanel key={task.id} task={task} tab={tab} idPrefix={idPrefix} />
+      : diagnosticTabs.map((key) => <section key={key} id={`${idPrefix}-panel-${key}`} className="task-info-panel diagnostic-panel" role="tabpanel" aria-labelledby={`${idPrefix}-tab-${key}`} tabIndex={0} hidden={tab !== key}>
+        <p className="diagnostic-note">BT 下载引擎尚未接入，暂无下载过程与诊断记录。</p>
+        {key === "diagnostics" && <ErrorDetails error={task.lastError} />}
+      </section>)}
+  </div>;
 }

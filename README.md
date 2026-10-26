@@ -15,7 +15,7 @@ bitDLoader 是一个 Tauri 2 + React 19 + TypeScript + Vite 桌面下载器。Ta
 - 统一下载队列，分组展示正在下载与等待下载；同时下载任务数 1–10、默认 3，支持等待任务右键优先下载、全部暂停和按创建顺序全部继续；
 - 右键“导出 → 导出未完成的文件”，另存已可靠保存的 HTTP 数据，保留原任务和断点；不会把残缺文件标记为下载完成，具体边界见 [docs/PartialExport.md](docs/PartialExport.md)；
 - 独立诊断记录，包含等待时间、请求重试、HTTP 状态、速度、流量和 confirmed/suspected/unknown findings；
-- React 任务列表、信息弹窗、错误详情、速度时间线、紧凑字体设置和 Hugeicons Stroke Rounded 图标；任务卡不再内联保存路径或“下载详情与诊断”入口。
+- React 任务列表、信息弹窗、错误详情、速度时间线、紧凑字体设置和 Hugeicons Stroke Rounded 图标；任务卡不再内联保存路径或“下载详情与诊断”入口。信息窗按基本信息、速度与流量、诊断、时间线分页，圆形关闭按钮位于右上角外侧，内容独立滚动。
 - React 任务卡支持右键、菜单键/Shift+F10 和“⋯”入口，提供紧凑任务菜单；“信息”打开原生弹窗，集中显示源和保存目录。已完成 HTTP 任务显示实际成品路径，checksum、真实诊断、速度曲线和时间线也在此处；诊断仅在打开信息窗时按 1 秒串行读取，关闭后卸载并停止读取。任务卡与菜单支持暂停/继续，无安全断点时显示原因并保留重新下载入口。
 - HTTP 已完成、失败、取消或上次中断的任务可以从头重新下载；已完成任务重新下载时会自动改名并保留原成品。可复制 HTTP 源链接和已有 BT 磁力 URI 到系统剪贴板。
 - HTTP failed/cancelled/paused 任务可修改 URL、目录、文件名、冲突策略、限速、代理、重试、headers 和 hash；保存只影响下次下载，不会立即启动。active/completed 任务及 BT 任务只读，并通过 revision 防止并发覆盖。
@@ -56,6 +56,8 @@ npm run tauri dev
 缺少 Node.js、npm 或 Cargo 时，脚本会显示错误并等待按键后退出，避免双击时窗口立即关闭。请将相应工具所在目录加入 Windows 用户 PATH；npm 应添加包含 `npm.cmd` 的文件夹路径，而非 `npm.cmd` 文件本身。修改 PATH 后需让启动脚本的进程读取新环境，重新登录 Windows 可确保生效。
 
 ## 验证边界
+
+2026-10-26 任务信息分页与外侧关闭按钮仅做源码静态核对及 `git diff --check`，未执行构建、测试、类型检查或桌面验证；下述编译检查为此前记录。
 
 现有 exe、MSI、NSIS 或 dist 产物不保证与最新源码同步。本轮下载队列源码已执行 `cargo fmt`，通过 `cargo check --manifest-path src-tauri/Cargo.toml --locked --offline --tests` 和前端 `tsc --noEmit` 类型检查；检查测试代码可编译不等于运行测试。未执行构建、测试或 GUI 验证，完整下载、诊断、批量操作及队列交互仍待验收。
 

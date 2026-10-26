@@ -149,7 +149,7 @@ pub enum ProtocolSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct HttpOptions {
-    /// `None` 继承全局配置，且使用非零值表达连接数。
+    /// `None` 自动选择连接策略；当前执行器支持上限 1、2、4。
     pub max_connections: Option<NonZeroU16>,
     pub headers: Vec<HttpHeader>,
     /// `None` 继承全局配置，零表示不重试。
@@ -296,6 +296,9 @@ pub enum TaskErrorStage {
 #[serde(rename_all = "camelCase")]
 pub struct ResumeInfo {
     pub durable_bytes: u64,
+    /// Only the verified continuous prefix can be exported without holes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exportable_bytes: Option<u64>,
     pub can_resume: bool,
     pub reason: Option<String>,
 }

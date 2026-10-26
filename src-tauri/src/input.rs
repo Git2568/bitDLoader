@@ -143,9 +143,9 @@ pub fn validate_create_request(request: &mut CreateTaskRequest) -> Result<(), Ta
     *url = parsed.url;
     if options
         .max_connections
-        .is_some_and(|value| value.get() != 1)
+        .is_some_and(|value| !matches!(value.get(), 1 | 2 | 4))
     {
-        return Err(invalid("当前版本 maxConnections 只允许 1"));
+        return Err(invalid("下载连接数 maxConnections 只允许 1、2、4，或省略以自动选择"));
     }
     if options.max_retries.is_some_and(|value| value > 10) {
         return Err(invalid("maxRetries 必须为 0 到 10，或省略以继承全局配置"));
@@ -314,6 +314,32 @@ mod tests {
         assert_eq!(parsed.protocol, "http");
         assert_eq!(parsed.url, "https://example.com/a%20file.iso");
         assert_eq!(parsed.suggested_name, "a file.iso");
+    }
+
+    #[test]
+    fn accepts_automatic_and_supported_http_connection_counts() {
+        for connections in [None, Some(1), Some(2), Some(4)] {
+            let mut req = request("https://example.com/file");
+            if let ProtocolSpec::Http { options, .. } = &mut req.spec.protocol {
+                options.max_connections = connections.and_then(std::num::NonZeroU16::new);
+            }
+            validate_create_request(&mut req).unwrap();
+            if let ProtocolSpec::Http { options, .. } = req.spec.protocol {
+                assert_eq!(options.max_connections.map(|value| value.get()), connections);
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_unsupported_http_connection_counts() {
+        for connections in [3, 5, 8, u16::MAX] {
+            let mut req = request("https://example.com/file");
+            if let ProtocolSpec::Http { options, .. } = &mut req.spec.protocol {
+                options.max_connections = std::num::NonZeroU16::new(connections);
+            }
+            let error = validate_create_request(&mut req).unwrap_err();
+            assert!(error.message.contains("maxConnections"));
+        }
     }
 
     #[test]

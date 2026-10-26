@@ -29,6 +29,10 @@ struct Manifest {
     directories: Vec<PathBuf>,
     owned: Vec<OwnedFile>,
     pending: Option<OwnedFile>,
+    /// A legacy completed task cannot establish ownership from its present
+    /// filename. Keep this fact across retries rather than adopting the file.
+    #[serde(default, skip_serializing_if = "is_false")]
+    unverified_legacy_output: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -195,6 +199,11 @@ impl ArtifactStore {
         let manifest = self.with_legacy(task)?;
         // 先保存归属，再校验所有候选。部分删除失败后仍能重试。
         self.save(&task.id, &manifest)?;
+        if manifest.unverified_legacy_output {
+            return Err(failure(
+                "旧任务缺少文件归属记录，请取消勾选后删除任务，下载文件需手动处理",
+            ));
+        }
         let mut candidates = Vec::new();
         for item in &manifest.owned {
             match identity_at(&item.path)? {
@@ -258,6 +267,12 @@ impl ArtifactStore {
         let loaded = self.load(&task.id)?;
         let legacy = loaded.is_none();
         let mut manifest = loaded.unwrap_or_else(|| empty_manifest(&task.id));
+        if legacy
+            && task.status == TaskStatus::Completed
+            && matches!(&task.spec.protocol, ProtocolSpec::Http { .. })
+        {
+            manifest.unverified_legacy_output = true;
+        }
         resolve_pending(&mut manifest)?;
         prune_missing(&mut manifest)?;
         let directory = &task.spec.target.directory;
@@ -270,23 +285,6 @@ impl ArtifactStore {
             Err(_) => return Err(failure("无法确认下载目录")),
         };
         remember_directory(&mut manifest, directory.clone())?;
-        if legacy
-            && task.status == TaskStatus::Completed
-            && matches!(&task.spec.protocol, ProtocolSpec::Http { .. })
-        {
-            if let Some(name) = task
-                .spec
-                .target
-                .name
-                .as_deref()
-                .filter(|name| valid_name(OsStr::new(name)))
-            {
-                let path = directory.join(name);
-                if let Some(identity) = identity_at(&path)? {
-                    add_owned(&mut manifest, OwnedFile { path, identity })?;
-                }
-            }
-        }
         Ok(manifest)
     }
 
@@ -364,6 +362,10 @@ fn empty_manifest(id: &TaskId) -> Manifest {
         task_id: id.as_str().to_owned(),
         ..Manifest::default()
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn validate_id(id: &TaskId) -> Result<(), TaskError> {
@@ -612,5 +614,68 @@ fn failure(message: &str) -> TaskError {
         message: message.to_owned(),
         detail: None,
         retryable: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn completed_task(directory: &Path) -> TaskSnapshot {
+        let spec = serde_json::from_value(serde_json::json!({
+            "target": { "directory": directory, "name": "finished.bin" },
+            "protocol": { "type": "http", "url": "https://example.com/finished.bin" }
+        }))
+        .unwrap();
+        let mut task = TaskSnapshot::new(TaskId::new("legacy-download"), spec);
+        task.status = TaskStatus::Completed;
+        task
+    }
+
+    #[test]
+    fn legacy_completed_task_cannot_adopt_a_present_same_named_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let task = completed_task(directory.path());
+        let path = directory.path().join("finished.bin");
+        fs::write(&path, b"a user's replacement file").unwrap();
+        let root = directory.path().join("manifests");
+        let store = ArtifactStore::new(root.clone());
+
+        // Remembering before a manual retry must not turn the old pathname
+        // into an ownership claim, including after the application restarts.
+        store.remember_legacy(&task).unwrap();
+        let manifest = store.load(&task.id).unwrap().unwrap();
+        assert!(manifest.unverified_legacy_output);
+        assert!(manifest.owned.is_empty());
+        drop(store);
+        let reopened = ArtifactStore::new(root);
+        let failure = reopened.delete_files(&task).unwrap_err();
+        assert!(failure.message.contains("缺少文件归属记录"));
+        assert_eq!(fs::read(path).unwrap(), b"a user's replacement file");
+    }
+
+    #[test]
+    fn completed_output_with_recorded_identity_can_still_be_deleted() {
+        let directory = tempfile::tempdir().unwrap();
+        let task = completed_task(directory.path());
+        let path = directory.path().join("finished.bin");
+        let mut file = File::create(&path).unwrap();
+        file.write_all(b"owned output").unwrap();
+        file.sync_all().unwrap();
+        let store = ArtifactStore::new(directory.path().join("manifests"));
+        store.prepare_output(&task.id, &path, &file).unwrap();
+        drop(file);
+        store.confirm_output(&task.id, &path).unwrap();
+
+        store.delete_files(&task).unwrap();
+
+        assert!(!path.exists());
+        assert!(
+            !store
+                .load(&task.id)
+                .unwrap()
+                .unwrap()
+                .unverified_legacy_output
+        );
     }
 }

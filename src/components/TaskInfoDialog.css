@@ -1,31 +1,117 @@
 .task-info-dialog {
-  width: min(54rem, calc(100% - 2rem));
-  max-height: calc(100dvh - 2rem);
-  overflow-y: auto;
-  padding: 1.25rem;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: #fff;
+  position: fixed;
+  inset: 0;
+  width: min(54rem, calc(100vw - 4rem));
+  max-width: calc(100vw - 4rem);
+  height: fit-content;
+  max-height: calc(100dvh - 4rem);
+  margin: auto;
+  padding: 0;
+  border: 0;
+  overflow: visible;
+  background: transparent;
   color: #283c5c;
-  box-shadow: 0 20px 70px #0b214d32;
 }
 
 .task-info-dialog::backdrop {
   background: #13244265;
 }
 
-.task-info-heading {
+.task-info-frame {
   display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 1rem;
-  margin-bottom: .75rem;
+  flex-direction: column;
+  min-height: 0;
+  max-height: calc(100dvh - 4rem);
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #fff;
+  box-shadow: 0 20px 70px #0b214d32;
+}
+
+.task-info-close {
+  position: absolute;
+  top: -14px;
+  right: -14px;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid #dce4ef;
+  border-radius: 50%;
+  background: #fff;
+  color: #657893;
+  box-shadow: 0 3px 12px #0b214d24;
+}
+
+.task-info-close:hover {
+  background: #f0f4fc;
+  color: #285de0;
+}
+
+.task-info-close:focus-visible {
+  outline: 3px solid #8aabff;
+  outline-offset: 3px;
+}
+
+.task-info-heading {
+  flex: 0 0 auto;
+  padding: 1rem 1.25rem .5rem;
 }
 
 .task-info-heading h2 {
   margin: 0;
   font-size: 1.125rem;
   font-weight: 600;
+}
+
+.task-info-tabs {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: 0 1.25rem;
+  padding: 0 1.25rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.task-info-tabs > button {
+  padding: .625rem .125rem;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  color: #65768f;
+  white-space: nowrap;
+}
+
+.task-info-tabs > button[aria-selected="true"] {
+  border-bottom-color: var(--blue);
+  color: var(--blue);
+  font-weight: 600;
+}
+
+.task-info-tabs > button:focus-visible {
+  outline: 2px solid #8aabff;
+  outline-offset: -2px;
+}
+
+.task-info-body {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding: 1rem 1.25rem 1.25rem;
+}
+
+.task-info-panel[hidden] {
+  display: none;
+}
+
+.task-info-panel:focus-visible {
+  outline: 2px solid #8aabff;
+  outline-offset: -2px;
 }
 
 .task-info-facts {
@@ -53,20 +139,18 @@
   user-select: text;
 }
 
-.task-info-source {
-  max-height: 5.5rem;
-  overflow-y: auto;
-}
-
-.task-info-footer {
-  display: flex;
-  justify-content: flex-end;
-  margin-top: 1rem;
-}
-
 @media (max-width: 480px) {
-  .task-info-dialog {
-    padding: 1rem;
+  .task-info-heading {
+    padding-inline: 1rem;
+  }
+
+  .task-info-tabs {
+    gap: 0 .75rem;
+    padding-inline: 1rem;
+  }
+
+  .task-info-body {
+    padding: .875rem 1rem 1rem;
   }
 
   .task-info-facts > div {

@@ -52,6 +52,7 @@ export default function TaskOptionsDialog({ task, readOnly = false, onClose, onS
   const [limitMode, setLimitMode] = useState<LimitMode>(baseline.options.downloadLimit.type);
   const [limit, setLimit] = useState(initialRate.value);
   const [unit, setUnit] = useState(initialRate.unit);
+  const [connections, setConnections] = useState(String(http?.options.maxConnections ?? "auto"));
   const [proxy, setProxy] = useState(baseline.options.proxy.type);
   const [proxyAddress, setProxyAddress] = useState(baseline.options.proxy.type === "custom" ? baseline.options.proxy.value : "");
   const [retries, setRetries] = useState(http?.options.maxRetries?.toString() ?? "");
@@ -84,7 +85,7 @@ export default function TaskOptionsDialog({ task, readOnly = false, onClose, onS
   if (readOnly) explanation = "任务操作正在处理中，暂时只能查看。";
   else if (!http) explanation = "BT 下载引擎尚未接入，当前仅查看已有任务选项。";
   else if (task.status === "completed") explanation = "已完成任务的选项仅供查看，以保留实际下载文件的位置。";
-  else if (isActive(task.status)) explanation = "下载运行中，选项仅供查看。请先取消任务，再重新打开选项修改。";
+  else if (isActive(task.status)) explanation = "下载运行中，选项仅供查看。请先暂停任务，再重新打开选项修改。";
   else if (stale || openedReadOnly) explanation = "任务状态或选项已变化，请关闭后重新打开，以查看或修改最新选项。";
   else if (!desktopAvailable) explanation = "浏览器预览仅供查看，请在桌面程序中修改任务选项。";
   else if (!canEdit) explanation = "当前任务状态下选项仅供查看。";
@@ -146,6 +147,10 @@ export default function TaskOptionsDialog({ task, readOnly = false, onClose, onS
       }
       downloadLimit = { type: "bytes_per_second", value: Math.floor(bytesPerSecond) };
     }
+    const maxConnections = connections === "auto" ? null : Number(connections);
+    if (maxConnections !== null && ![1, 2, 4].includes(maxConnections)) {
+      validationError("下载连接请选择自动、单连接、2 连接或 4 连接。", "download", "connections"); return;
+    }
     let taskProxy: ProxyChoice;
     try { taskProxy = taskProxyChoice(proxy, proxyAddress); }
     catch (cause) { validationError(errorMessage(cause), "download", proxy === "custom" ? "proxy-address" : "proxy"); return; }
@@ -174,7 +179,7 @@ export default function TaskOptionsDialog({ task, readOnly = false, onClose, onS
       ...baseline,
       target: { directory: directory.trim(), name: cleanName || null },
       options: { ...baseline.options, downloadLimit, proxy: taskProxy, fileConflict: conflict },
-      protocol: { ...http, url: cleanUrl, options: { ...http.options, headers: requestHeaders, maxRetries: retryCount } },
+      protocol: { ...http, url: cleanUrl, options: { ...http.options, maxConnections, headers: requestHeaders, maxRetries: retryCount } },
       checksum: algorithm !== "none" && cleanHash ? { algorithm, expected: cleanHash } : null,
     };
     submitting.current = true;
@@ -186,6 +191,7 @@ export default function TaskOptionsDialog({ task, readOnly = false, onClose, onS
       if (/来源网页|Referer/.test(message)) validationError(message, "advanced", "referer");
       else if (/请求头/.test(message)) validationError(message, "advanced", "headers");
       else if (/重试|maxRetries/.test(message)) validationError(message, "advanced", "retries");
+      else if (/下载连接|连接数|maxConnections/.test(message)) validationError(message, "download", "connections");
       else if (/校验/.test(message)) validationError(message, "basic", algorithm === "none" ? "checksum" : "hash");
       else if (/输出名称|文件名/.test(message)) validationError(message, "basic", "name");
       else if (/代理|Proxy/.test(message)) validationError(message, "download", proxy === "custom" ? "proxy-address" : "proxy");
@@ -225,6 +231,7 @@ export default function TaskOptionsDialog({ task, readOnly = false, onClose, onS
           {algorithm !== "none" && <div className="download-options-row"><label htmlFor={`${fieldId}-hash`}>预期校验值</label><input id={`${fieldId}-hash`} className="mono" value={hash} readOnly={locked} onChange={(event) => setHash(event.target.value)} placeholder={`${algorithm === "md5" ? 32 : 64} 位十六进制字符，留空不校验`} spellCheck={false} autoComplete="off" /></div>}
         </>}
         {tab === "download" && <>
+          {http && <div className="download-options-row"><label htmlFor={`${fieldId}-connections`}>下载连接</label><select id={`${fieldId}-connections`} value={connections} disabled={locked} onChange={(event) => setConnections(event.target.value)}><option value="auto">自动</option><option value="1">单连接</option><option value="2">2 连接</option><option value="4">4 连接</option>{!["auto", "1", "2", "4"].includes(connections) && <option value={connections}>{connections} 连接（原设置）</option>}</select></div>}
           <div className="download-options-row"><label htmlFor={`${fieldId}-limit-mode`}>下载限速</label><div className="download-options-limit"><select id={`${fieldId}-limit-mode`} value={limitMode} disabled={locked} onChange={(event) => setLimitMode(event.target.value as LimitMode)}><option value="inherit">继承默认设置</option><option value="unlimited">不限速</option><option value="bytes_per_second">自定义上限</option></select>{limitMode === "bytes_per_second" && <><input id={`${fieldId}-limit`} aria-label="下载速度上限" type="number" min="0.001" step="any" inputMode="decimal" value={limit} readOnly={locked} onChange={(event) => setLimit(event.target.value)} /><select aria-label="限速单位" value={unit} disabled={locked} onChange={(event) => setUnit(event.target.value)}><option value="1048576">MiB/s</option><option value="1024">KiB/s</option><option value="1">B/s</option></select></>}</div></div>
           <TaskProxyFields id={`${fieldId}-proxy`} mode={proxy} address={proxyAddress} onModeChange={setProxy} onAddressChange={setProxyAddress} disabled={locked} />
           {bt && <div className="download-options-row"><label htmlFor={`${fieldId}-upload`}>上传限速</label><input id={`${fieldId}-upload`} value={describeLimit(bt.options.uploadLimit)} readOnly /></div>}

@@ -1,7 +1,7 @@
-//! Single-connection, bounded-memory HTTP downloads.
-//! Managed downloads additionally persist and validate resumable prefixes.
+//! Bounded-memory HTTP downloads with durable single-stream and range engines.
 
 pub(crate) mod resume;
+mod segmented;
 
 use std::{
     io,

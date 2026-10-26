@@ -1,35 +1,20 @@
 .task-diagnostics {
-  margin-top: 16px;
   font-size: .875rem;
   line-height: 1.6;
   color: #526783;
 }
 
-.task-diagnostics > h3 {
-  margin: 0;
-  color: #344d70;
-  font-size: 1rem;
-  font-weight: 550;
-}
-
-.diagnostic-timeline > summary {
-  width: fit-content;
-  cursor: pointer;
-  color: #486eaa;
-  border-radius: 3px;
-}
-
-.diagnostic-timeline > summary:focus-visible,
 .diagnostic-panel button:focus-visible {
   outline: 2px solid #688ccb;
   outline-offset: 3px;
 }
 
 .diagnostic-panel {
-  margin-top: 9px;
-  padding-top: 8px;
-  border-top: 1px solid #e8edf5;
   overflow-wrap: anywhere;
+}
+
+.task-diagnostics .diagnostic-panel[hidden] {
+  display: none;
 }
 
 .diagnostic-toolbar {
@@ -85,11 +70,17 @@
   margin-top: 10px;
 }
 
+.diagnostic-primary-section {
+  border-top: 0;
+  padding-top: 0;
+  margin-top: 0;
+}
+
 .diagnostic-section h4,
 .diagnostic-failure h4 {
   font-size: .9rem;
   font-weight: 550;
-  margin-bottom: 6px;
+  margin: 0 0 6px;
 }
 
 .diagnostic-note {
@@ -219,19 +210,10 @@
   color: #6f819b;
 }
 
-.diagnostic-timeline {
-  margin-top: 10px;
-  padding-top: 9px;
-  border-top: 1px solid #edf1f6;
-}
-
 .diagnostic-timeline ol {
   list-style: none;
   padding: 0;
   margin: 7px 0 0;
-  max-height: 13rem;
-  overflow-y: auto;
-  scrollbar-gutter: stable;
 }
 
 .diagnostic-timeline li {

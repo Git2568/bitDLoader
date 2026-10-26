@@ -532,15 +532,20 @@ impl TaskManager {
             }
             self.store.artifacts().remember_legacy(&previous)?;
             let mut updated = previous;
-            if resume::fingerprint(&updated.spec) != resume::fingerprint(&request.spec) {
-                self.store.clear_resume(&updated.id)?;
+            let discard_resume =
+                resume::fingerprint(&updated.spec) != resume::fingerprint(&request.spec);
+            if discard_resume {
                 updated.resume = None;
                 updated.progress = TaskProgress::default();
             }
             updated.spec = request.spec;
             updated.revision = updated.revision.saturating_add(1);
             updated.updated_at_ms = now_ms();
-            self.store.save_task(&updated)?;
+            if discard_resume {
+                self.store.save_task_discarding_resume(&updated)?;
+            } else {
+                self.store.save_task(&updated)?;
+            }
             if let Some(task) = active.get_mut(id) {
                 task.snapshot = updated.clone();
             }
@@ -626,10 +631,11 @@ impl TaskManager {
                     "任务仍在结束处理中，请稍后再试",
                 ));
             }
-            if !keep_resume {
-                self.store.clear_resume(&snapshot.id)?;
-            }
-            self.store.start_task(&snapshot, &diagnostics.snapshot())?;
+            self.store.start_task_with_resume_policy(
+                &snapshot,
+                &diagnostics.snapshot(),
+                !keep_resume,
+            )?;
             let queue_order = waiting_tasks(&active)
                 .last()
                 .map_or(0, |task| task.queue_order.saturating_add(1));

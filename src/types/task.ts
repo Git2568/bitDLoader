@@ -53,7 +53,7 @@ export interface TaskSnapshot {
     | { type: "http"; activeConnections: number; rangeSupported: boolean | null }
     | { type: "bt"; metadataReady: boolean; connectedPeers: number; seeding: "inactive" | "seeding" | "paused" };
   lastError: TaskError | null;
-  resume?: { durableBytes: number; canResume: boolean; reason: string | null } | null;
+  resume?: { durableBytes: number; exportableBytes?: number | null; canResume: boolean; reason: string | null } | null;
   revision: number;
   createdAtMs: number;
   updatedAtMs: number;
@@ -122,6 +122,7 @@ export interface TaskDiagnostics {
   retryCount: number;
   maxRetries: number;
   activeConnections: number;
+  peakActiveConnections?: number;
   httpStatus: number | null;
   lastDataAtMs: number | null;
   limitBytesPerSec: number | null;
@@ -153,7 +154,9 @@ export const canPauseTask = (task: TaskSnapshot) => task.spec.protocol.type === 
 export const canResumeTask = (task: TaskSnapshot) => task.spec.protocol.type === "http" && ["paused", "failed"].includes(task.status) && (task.resume ? task.resume.canResume : task.progress.completedBytes === 0);
 export const canExportIncomplete = (task: TaskSnapshot) => task.spec.protocol.type === "http"
   && ["queued", "preparing", "downloading", "verifying", "pausing", "paused", "failed"].includes(task.status)
-  && Math.max(task.progress.completedBytes, task.resume?.durableBytes ?? 0) > 0;
+  && (isActive(task.status)
+    ? Math.max(task.progress.completedBytes, task.resume?.durableBytes ?? 0) > 0
+    : (task.resume?.exportableBytes ?? task.resume?.durableBytes ?? task.progress.completedBytes) > 0);
 
 export function taskName(task: TaskSnapshot): string {
   if (task.spec.target.name) return task.spec.target.name;

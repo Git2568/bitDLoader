@@ -30,6 +30,7 @@ export default function HttpTaskDialog({ draft, defaults, onClose, onCreated }: 
   const [limitMode, setLimitMode] = useState<RateLimit["type"]>("inherit");
   const [limit, setLimit] = useState("");
   const [unit, setUnit] = useState("1048576");
+  const [connections, setConnections] = useState("auto");
   const [proxy, setProxy] = useState<ProxyChoice["type"]>("inherit");
   const [proxyAddress, setProxyAddress] = useState("");
   const [headers, setHeaders] = useState("");
@@ -115,6 +116,10 @@ export default function HttpTaskDialog({ draft, defaults, onClose, onCreated }: 
       }
       downloadLimit = { type: "bytes_per_second", value: Math.floor(bytesPerSec) };
     }
+    const maxConnections = connections === "auto" ? null : Number(connections);
+    if (maxConnections !== null && ![1, 2, 4].includes(maxConnections)) {
+      invalid("下载连接请选择自动、单连接、2 连接或 4 连接。", "connections", "download"); return;
+    }
     let taskProxy: ProxyChoice;
     try { taskProxy = taskProxyChoice(proxy, proxyAddress); }
     catch (cause) { invalid(errorMessage(cause), proxy === "custom" ? "proxy-address" : "proxy", "download"); return; }
@@ -146,7 +151,7 @@ export default function HttpTaskDialog({ draft, defaults, onClose, onCreated }: 
           priority: "normal", startPaused: false, downloadLimit,
           proxy: taskProxy, fileConflict: conflict,
         },
-        protocol: { type: "http", url: parsed.url, options: { maxConnections: 1, headers: requestHeaders, maxRetries: retryCount } },
+        protocol: { type: "http", url: parsed.url, options: { maxConnections, headers: requestHeaders, maxRetries: retryCount } },
         checksum: algorithm !== "none" && cleanHash ? { algorithm, expected: cleanHash } : null,
       };
       creating = true;
@@ -160,6 +165,7 @@ export default function HttpTaskDialog({ draft, defaults, onClose, onCreated }: 
       else if (/来源网页|Referer/.test(message)) invalid(message, "referer", "advanced");
       else if (/请求头/.test(message)) invalid(message, "headers", "advanced");
       else if (/重试|maxRetries/.test(message)) invalid(message, "retries", "advanced");
+      else if (/下载连接|连接数|maxConnections/.test(message)) invalid(message, "connections", "download");
       else if (/代理|Proxy/.test(message)) invalid(message, proxy === "custom" ? "proxy-address" : "proxy", "download");
       else setError(message);
     } finally {
@@ -195,6 +201,7 @@ export default function HttpTaskDialog({ draft, defaults, onClose, onCreated }: 
             {algorithm !== "none" && <div className="download-options-row"><label htmlFor={`${fieldId}-hash`}>预期校验值</label><input id={`${fieldId}-hash`} className="mono hash-input" value={hash} onChange={(event) => setHash(event.target.value)} placeholder={`${algorithm === "md5" ? 32 : 64} 位十六进制字符，留空不验证`} spellCheck={false} autoComplete="off" /></div>}
           </>}
           {tab === "download" && <>
+            {isHttp && <div className="download-options-row"><label htmlFor={`${fieldId}-connections`}>下载连接</label><select id={`${fieldId}-connections`} value={connections} onChange={(event) => setConnections(event.target.value)}><option value="auto">自动</option><option value="1">单连接</option><option value="2">2 连接</option><option value="4">4 连接</option></select></div>}
             <div className="download-options-row"><label htmlFor={`${fieldId}-limit-mode`}>下载限速</label><div className="download-options-limit">
               <select id={`${fieldId}-limit-mode`} value={limitMode} onChange={(event) => setLimitMode(event.target.value as typeof limitMode)}><option value="inherit">继承默认设置</option><option value="unlimited">不限速</option><option value="bytes_per_second">自定义上限</option></select>
               {limitMode === "bytes_per_second" && <><input id={`${fieldId}-limit`} aria-label="下载速度上限" type="number" min="0.001" step="any" inputMode="decimal" value={limit} onChange={(event) => setLimit(event.target.value)} placeholder="例如 5" /><select aria-label="限速单位" value={unit} onChange={(event) => setUnit(event.target.value)}><option value="1048576">MiB/s</option><option value="1024">KiB/s</option><option value="1">B/s</option></select></>}
